@@ -13,6 +13,7 @@ from shoulder_module import ShoulderTracker
 from elbow_module import ElbowTracker
 from trunk_module import TrunkTracker                # FRONT VIEW: lateral lean
 from trunk_flex_module import TrunkFlexTracker       # SIDE VIEW: flex/ext (webcam)
+from avatar_rendered import AvatarRenderer
 
 mp_pose = mp_solutions.pose
 mp_drawing = mp_solutions.drawing_utils
@@ -35,6 +36,12 @@ LEFT_SHOULDER_IDX = mp_pose.PoseLandmark.LEFT_SHOULDER.value
 RIGHT_SHOULDER_IDX = mp_pose.PoseLandmark.RIGHT_SHOULDER.value
 LEFT_ELBOW_IDX = mp_pose.PoseLandmark.LEFT_ELBOW.value
 RIGHT_ELBOW_IDX = mp_pose.PoseLandmark.RIGHT_ELBOW.value
+
+AVATAR_THRESHOLDS = [
+    ("STOP",     0.80, "Extreme fatigue detected. Stop immediately."),
+    ("FATIGUED", 0.65, "High fatigue detected. Reduce intensity."),
+    ("WARN",     0.45, "Fatigue increasing. Maintain good posture."),
+]
 
 
 # ---------- Sound helper ----------
@@ -86,97 +93,6 @@ def elbow_severity_for_side(side: str, fatigue_flag, fatigue_progress_flag) -> i
 
 def trunk_severity_from_comp(trunk_lat_comp: bool, trunk_flex_comp: bool) -> int:
     return 3 if (trunk_lat_comp or trunk_flex_comp) else 0
-
-
-# POC: Fatigue -> Avatar state
-class AvatarStateMachine:
-    """
-    Small hysteresis + persistence state machine to avoid flicker.
-    Uses fatigue F in [0..1].
-
-    States: OK, WARN, FATIGUED, STOP
-    """
-    def __init__(self, persist_s: float = 0.6):
-        self.state = "OK"
-        self.persist_s = persist_s
-        self._pending = None
-        self._pending_since = None
-
-        # Enter thresholds
-        self.warn_enter = 0.45
-        self.fat_enter = 0.65
-        self.stop_enter = 0.80
-
-        # Exit thresholds (hysteresis)
-        self.warn_exit = 0.40
-        self.fat_exit = 0.60
-        self.stop_exit = 0.75
-
-    def _target(self, F: float) -> str:
-        s = self.state
-        if s == "OK":
-            if F >= self.stop_enter:
-                return "STOP"
-            if F >= self.fat_enter:
-                return "FATIGUED"
-            if F >= self.warn_enter:
-                return "WARN"
-            return "OK"
-
-        if s == "WARN":
-            if F >= self.stop_enter:
-                return "STOP"
-            if F >= self.fat_enter:
-                return "FATIGUED"
-            if F < self.warn_exit:
-                return "OK"
-            return "WARN"
-
-        if s == "FATIGUED":
-            if F >= self.stop_enter:
-                return "STOP"
-            if F < self.fat_exit:
-                return "WARN"
-            return "FATIGUED"
-
-        if s == "STOP":
-            if F < self.stop_exit:
-                return "FATIGUED"
-            return "STOP"
-
-        return "OK"
-
-    def update(self, F: float, now: float) -> tuple[str, bool]:
-        tgt = self._target(F)
-
-        if tgt == self.state:
-            self._pending = None
-            self._pending_since = None
-            return self.state, False
-
-        if self._pending != tgt:
-            self._pending = tgt
-            self._pending_since = now
-            return self.state, False
-
-        assert self._pending_since is not None
-        if now - self._pending_since >= self.persist_s:
-            self.state = tgt
-            self._pending = None
-            self._pending_since = None
-            return self.state, True
-
-        return self.state, False
-
-
-def atomic_write_json(path: str, payload: dict) -> None:
-    """
-    Atomic write so the WS process never reads half-written JSON.
-    """
-    tmp = f"{path}.tmp"
-    with open(tmp, "w") as f:
-        json.dump(payload, f)
-    os.replace(tmp, path)
 
 
 # ---------- Depth helpers ----------
@@ -390,14 +306,16 @@ def main():
 
     prev_shoulder_fatigue = {"left": False, "right": False}
 
-    # POC: avatar state machine + json output throttle
-    avatar_fsm = AvatarStateMachine(persist_s=0.6)
-    FATIGUE_FILE = os.path.join(os.path.dirname(__file__), "fatigue.json")
-    last_fatigue_write = 0.0
-    FATIGUE_WRITE_HZ = 10.0  # 10 Hz is plenty
+    # Avatar (picture-in-picture)
+    # - Lazy init AFTER the OpenCV windows are created and we have started receiving frames.
+    # - Always visible (idle frame) even when not speaking.
+    avatar: AvatarRenderer | None = None
+    avatar_ready = False
+    avatar_last_state: str | None = None
+    avatar_init_time: float | None = None
 
     # Side camera (webcam) on RIGHT side
-    cap_side = cv2.VideoCapture(1)  # change index if needed
+    cap_side = cv2.VideoCapture(0)  # change index if needed
     cap_side.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
     cap_side.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
     cap_side.set(cv2.CAP_PROP_FPS, 30)
@@ -439,6 +357,7 @@ def main():
 
     cv2.namedWindow(WIN_FRONT, cv2.WINDOW_NORMAL)
     cv2.namedWindow(WIN_SIDE, cv2.WINDOW_NORMAL)
+    avatar_init_time = time.time()
 
     # Keep display reasonable; huge upscales can starve side cam processing
     FRONT_DISPLAY_W, FRONT_DISPLAY_H = 1920, 1080
@@ -467,6 +386,20 @@ def main():
         try:
             while p.isRunning():
                 now = time.time()
+                if (not avatar_ready) and (avatar_init_time is not None) and ((now - avatar_init_time) > 1.5) and (start_time is not None):
+                    try:
+                        avatar = AvatarRenderer(
+                            root=os.path.dirname(os.path.abspath(__file__)),
+                            fps=30,
+                        )
+                        avatar_ready = True
+                        avatar_last_state = None
+                        avatar.speak_async("Get set. Focus up..")
+
+                    except Exception as e:
+                        if (now - last_print) > 2.0:
+                            print("[warn] avatar init failed:", e)
+
 
                 # 1) SIDE CAM ALWAYS (grab latest to avoid stale buffering)
                 cap_side.grab()
@@ -556,17 +489,17 @@ def main():
                     intrinsics_K = try_get_intrinsics_from_start_handle(start_handle, w, h)
 
                 if now - last_print > 2.0:
-                    print(
-                        "RGB:", rgb_frame.shape,
-                        "DEPTH:", depth.shape,
-                        "dtype:", depth.dtype,
-                        "K:", "OK" if intrinsics_K is not None else "None",
-                        "elapsed:", f"{(now - start_time):.2f}s",
-                        "| SIDE:",
-                        cap_side.get(cv2.CAP_PROP_FRAME_WIDTH),
-                        cap_side.get(cv2.CAP_PROP_FRAME_HEIGHT),
-                        cap_side.get(cv2.CAP_PROP_FPS),
-                    )
+                    # print(
+                    #     "RGB:", rgb_frame.shape,
+                    #     "DEPTH:", depth.shape,
+                    #     "dtype:", depth.dtype,
+                    #     "K:", "OK" if intrinsics_K is not None else "None",
+                    #     "elapsed:", f"{(now - start_time):.2f}s",
+                    #     "| SIDE:",
+                    #     cap_side.get(cv2.CAP_PROP_FRAME_WIDTH),
+                    #     cap_side.get(cv2.CAP_PROP_FRAME_HEIGHT),
+                    #     cap_side.get(cv2.CAP_PROP_FPS),
+                    # )
                     last_print = now
 
                 # FRONT view pose (OAK RGB) 
@@ -721,25 +654,18 @@ def main():
 
                 F = 0.6 * shoulder_score + 0.4 * trunk_score
                 F = max(0.0, min(1.0, F))
-                health = 1.0 - F
+                # -------- Avatar speech trigger (event-driven) --------
+                # -------- Avatar state machine (edge-triggered) --------
+                if avatar_ready:
+                    for state, threshold, text in AVATAR_THRESHOLDS:
+                        if F >= threshold:
+                            if avatar_last_state != state:
+                                avatar.speak_async(text)
+                                avatar_last_state = state
+                            break
+                        if F < 0.35:
+                            avatar_last_state = None
 
-                # POC: write fatigue.json
-                avatar_state, _changed = avatar_fsm.update(F, now)
-                # throttle writes to reduce disk churn
-                if (now - last_fatigue_write) >= (1.0 / FATIGUE_WRITE_HZ):
-                    payload = {
-                        "fatigue": float(F),          # in [0..1]
-                        "health": float(health),      # optional
-                        "state": avatar_state,        # OK | WARN | FATIGUED | STOP
-                        "ts": float(now),
-                    }
-                    try:
-                        atomic_write_json(FATIGUE_FILE, payload)
-                    except Exception as e:
-                        # don't kill the pipeline if disk write fails
-                        if (now - last_print) > 2.0:
-                            print("[warn] failed to write fatigue.json:", e)
-                    last_fatigue_write = now
 
                 # ==========================================================
                 # 3) FRONT WRITINGS (restored, slightly smaller)
@@ -945,6 +871,40 @@ def main():
                         trunk_flex_delta_mean=trunk_flex_delta_mean,
                         trunk_flex_sd_ratio=trunk_flex_sd_ratio,
                     )
+
+                if avatar_ready:
+                    avatar_frame = avatar.get_frame() 
+
+                    if avatar_frame is not None:
+                        AVATAR_W, AVATAR_H = 120, 120
+                        PAD = 10
+
+                        avatar_small = cv2.resize(
+                            avatar_frame, (AVATAR_W, AVATAR_H), interpolation=cv2.INTER_AREA
+                        )
+
+                        h0, w0 = rgb_frame.shape[:2]
+                        x0 = max(0, w0 - AVATAR_W - PAD)
+                        y0 = max(0, h0 - AVATAR_H - PAD)
+
+                        roi = rgb_frame[y0:y0+AVATAR_H, x0:x0+AVATAR_W]
+
+                        if avatar_small.shape[2] == 4:
+                            alpha = avatar_small[:, :, 3].astype(np.float32) / 255.0
+                            alpha = alpha[..., None]  # (H,W,1)
+
+                            fg = avatar_small[:, :, :3].astype(np.float32)
+                            bg = roi.astype(np.float32)
+
+                            blended = fg * alpha + bg * (1.0 - alpha)
+                            rgb_frame[y0:y0+AVATAR_H, x0:x0+AVATAR_W] = blended.astype(np.uint8)
+                        else:
+                            # fallback (no alpha): hard paste
+                            rgb_frame[y0:y0+AVATAR_H, x0:x0+AVATAR_W] = avatar_small
+
+
+
+
 
                 # SHOW (resize frames for display)
                 front_show = cv2.resize(rgb_frame, (FRONT_DISPLAY_W, FRONT_DISPLAY_H), interpolation=cv2.INTER_LINEAR)
