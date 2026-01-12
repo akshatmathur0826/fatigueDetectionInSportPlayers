@@ -7,7 +7,7 @@ from mediapipe import solutions as mp_solutions  # type: ignore
 mp_pose = mp_solutions.pose
 
 
-#  small helpers 
+# ---------- small helpers ----------
 def to_np(lm):
     return np.array([lm.x, lm.y, lm.z], dtype=np.float32)
 
@@ -25,7 +25,7 @@ def angle_between(a, b, deg=True):
     return np.degrees(ang) if deg else ang
 
 
-#  shoulder abduction angle (legacy XY plane) 
+# ---------- shoulder abduction angle (legacy XY plane) ----------
 def shoulder_abduction_angle_xy(landmarks, image_w, image_h, side="right"):
     if side == "right":
         shoulder = landmarks[12]
@@ -40,8 +40,8 @@ def shoulder_abduction_angle_xy(landmarks, image_w, image_h, side="right"):
     # trunk vector based on mid-shoulder and mid-hip
     sh_mid = 0.5 * (to_np(landmarks[11]) + to_np(landmarks[12]))
     hip_mid = 0.5 * (to_np(landmarks[23]) + to_np(landmarks[24]))
-    trunk_vec = sh_mid - hip_mid   # goes upward
-    upper_arm_vec = el - sh        # shoulder -> elbow
+    trunk_vec = sh_mid - hip_mid  # goes upward
+    upper_arm_vec = el - sh  # shoulder -> elbow
 
     # project to XY plane (front view)
     trunk_xy = np.array([trunk_vec[0], trunk_vec[1], 0.0], dtype=np.float32)
@@ -55,7 +55,6 @@ def shoulder_abduction_angle_xy(landmarks, image_w, image_h, side="right"):
 
 # ---------- shoulder abduction angle (true 3D metric, meters) ----------
 def shoulder_abduction_angle_3d(metric_points: dict[int, np.ndarray], side="right"):
-    
     # Mediapipe indices
     if side == "right":
         shoulder_i, elbow_i = 12, 14
@@ -85,8 +84,6 @@ def shoulder_abduction_angle_3d(metric_points: dict[int, np.ndarray], side="righ
 
 
 class ShoulderTracker:
-   
-
     def __init__(
         self,
         start_time: float,
@@ -95,7 +92,7 @@ class ShoulderTracker:
         down_th=100.0,
         baseline_reps=5,
         window_reps=3,
-        drop_pct=0.07,
+        drop_pct=0.055,
         posture_hold_time=3.0,
     ):
         self.start_time = start_time
@@ -108,56 +105,59 @@ class ShoulderTracker:
         # ROM fatigue config
         self.BASELINE_REPS = baseline_reps
         self.WINDOW_REPS = window_reps
-        self.DROP_PCT = drop_pct          # fraction drop from baseline for ROM fatigue onset
+        self.DROP_PCT = drop_pct  # fraction drop from baseline for ROM fatigue onset
         self.POSTURE_HOLD_TIME = posture_hold_time  # sec to hold hips/knees posture
 
         # smaller per-window drop threshold for ROM progression (worsening)
         self.PROG_DROP_PCT = self.DROP_PCT / 2.0
 
         # per-side ROM trackers
-        self.baseline_roms   = {s: [] for s in self.sides}
-        self.baseline_ready  = {s: False for s in self.sides}
+        self.baseline_roms = {s: [] for s in self.sides}
+        self.baseline_ready = {s: False for s in self.sides}
 
         # DISCRETE ROM windows: collect ROMs for current window, then reset
-        self.window_reps              = {s: [] for s in self.sides}  # current window's rep ROMs
-        self.window_means             = {s: [] for s in self.sides}  # history of ROM window means
-        self.progressive_drop_streak  = {s: 0 for s in self.sides}   # worsening streak (ROM)
+        self.window_reps = {s: [] for s in self.sides}  # current window's rep ROMs
+        self.window_means = {s: [] for s in self.sides}  # history of ROM window means
+        self.progressive_drop_streak = {s: 0 for s in self.sides}  # worsening streak (ROM)
 
         # per-side rep state
-        self.state   = {s: "down" for s in self.sides}
+        self.state = {s: "down" for s in self.sides}
         self.rep_min = {s: None for s in self.sides}
         self.rep_max = {s: None for s in self.sides}
 
+        # NEW: per-side rep counts
+        self.rep_count = {s: 0 for s in self.sides}
+
         # posture timers (extreme fatigue: hands on hips/knees)
-        self.hips_timer  = {s: None for s in self.sides}
+        self.hips_timer = {s: None for s in self.sides}
         self.knees_timer = {s: None for s in self.sides}
 
         # ----- angle smoothing & angular velocity (per side) -----
-        self.angle_ema   = {s: None for s in self.sides}   # smoothed angle (deg)
-        self.prev_angle  = {s: None for s in self.sides}   # previous smoothed angle (deg)
-        self.prev_time   = {s: start_time for s in self.sides}
-        self.ang_vel     = {s: None for s in self.sides}   # current angular velocity (deg/s)
+        self.angle_ema = {s: None for s in self.sides}  # smoothed angle (deg)
+        self.prev_angle = {s: None for s in self.sides}  # previous smoothed angle (deg)
+        self.prev_time = {s: start_time for s in self.sides}
+        self.ang_vel = {s: None for s in self.sides}  # current angular velocity (deg/s)
 
         # smoothing + velocity config
-        self.VEL_ALPHA        = 0.3      # EMA smoothing factor for angle
-        self.VEL_WINDOW_SIZE  = 30       # frames (~2 s at 15 fps)
-        self.vel_window       = {s: [] for s in self.sides}  # sliding window of ω (if needed later)
+        self.VEL_ALPHA = 0.3  # EMA smoothing factor for angle
+        self.VEL_WINDOW_SIZE = 30  # frames (~2 s at 15 fps)
+        self.vel_window = {s: [] for s in self.sides}  # sliding window of ω (if needed later)
 
         # ----- peak concentric velocity (PCV) per rep -----
         self.current_rep_pcv = {s: None for s in self.sides}
-        self.pcv_history     = {s: []   for s in self.sides}
+        self.pcv_history = {s: [] for s in self.sides}
 
         # ----- velocity baseline and windows -----
-        self.vel_baseline_pcv    = {s: None for s in self.sides}
-        self.vel_baseline_ready  = {s: False for s in self.sides}
-        self.vel_window_reps     = {s: [] for s in self.sides}
-        self.vel_window_means    = {s: [] for s in self.sides}
-        self.vel_loss_history    = {s: [] for s in self.sides}
-        self.vel_loss_current    = {s: None for s in self.sides}
+        self.vel_baseline_pcv = {s: None for s in self.sides}
+        self.vel_baseline_ready = {s: False for s in self.sides}
+        self.vel_window_reps = {s: [] for s in self.sides}
+        self.vel_window_means = {s: [] for s in self.sides}
+        self.vel_loss_history = {s: [] for s in self.sides}
+        self.vel_loss_current = {s: None for s in self.sides}
 
         # velocity thresholds (percent loss vs baseline PCV)
-        self.VEL_ONSET_PCT    = 10.0   # onset around 10% loss
-        self.VEL_PROGRESS_PCT = 25.0   # more severe loss 25%
+        self.VEL_ONSET_PCT = 10.0  # onset around 10% loss
+        self.VEL_PROGRESS_PCT = 25.0  # more severe loss 25%
 
     def _fatigue_drop_pct(self, baseline, current):
         if baseline is None or current is None or baseline <= 1e-6:
@@ -166,23 +166,26 @@ class ShoulderTracker:
 
     # ---------- main processing ----------
     def process_front_landmarks(self, lm_front, frame_shape, metric_points=None):
-        
         h_f, w_f = frame_shape[:2]
         elapsed = time.time() - self.start_time
 
         # init per-frame containers
         abduction_angles = {s: None for s in self.sides}
-        hand_on_hips     = {s: False for s in self.sides}
-        hand_on_knees    = {s: False for s in self.sides}
-        fatigue_flag          = {s: False for s in self.sides}
+        hand_on_hips = {s: False for s in self.sides}
+        hand_on_knees = {s: False for s in self.sides}
+        fatigue_flag = {s: False for s in self.sides}
         fatigue_progress_flag = {s: False for s in self.sides}
-        extreme_fatigue       = {s: False for s in self.sides}
-        drop_pct              = {s: None for s in self.sides}
-        baseline_val          = {s: None for s in self.sides}
-        current_val           = {s: None for s in self.sides}
-        baseline_counts       = {s: len(self.baseline_roms[s]) for s in self.sides}
-        ang_velocity          = {s: None for s in self.sides}
-        vel_loss              = {s: None for s in self.sides}
+        extreme_fatigue = {s: False for s in self.sides}
+        drop_pct = {s: None for s in self.sides}
+        baseline_val = {s: None for s in self.sides}
+        current_val = {s: None for s in self.sides}
+        baseline_counts = {s: len(self.baseline_roms[s]) for s in self.sides}
+        ang_velocity = {s: None for s in self.sides}
+        vel_loss = {s: None for s in self.sides}
+
+        # NEW: rep counts + one-frame rep event pulse
+        rep_counts = {s: self.rep_count[s] for s in self.sides}
+        rep_event = {s: False for s in self.sides}
 
         # if no pose this frame, just return the empty data
         if lm_front is None:
@@ -199,6 +202,8 @@ class ShoulderTracker:
                 hand_on_knees,
                 ang_velocity,
                 vel_loss,
+                rep_counts,   # NEW
+                rep_event,    # NEW
             )
 
         # --- compute abduction angles per side ---
@@ -239,11 +244,10 @@ class ShoulderTracker:
 
                 # clamp out ridiculous jumps (tracking glitches)
                 if abs(dtheta) < 25.0:
-                    omega = dtheta / dt          # deg/s
+                    omega = dtheta / dt  # deg/s
                     self.ang_vel[s] = omega
                     ang_velocity[s] = omega
 
-                    # keep a small window if you later want mean / SD of ω
                     vw = self.vel_window[s]
                     vw.append(omega)
                     if len(vw) > self.VEL_WINDOW_SIZE:
@@ -255,22 +259,22 @@ class ShoulderTracker:
 
         # --- hands on hips / knees detection (unchanged: MP normalized coords) ---
         right_wrist = to_np(lm_front[16])
-        right_hip   = to_np(lm_front[24])
-        right_knee  = to_np(lm_front[26])
+        right_hip = to_np(lm_front[24])
+        right_knee = to_np(lm_front[26])
 
-        left_wrist  = to_np(lm_front[15])
-        left_hip    = to_np(lm_front[23])
-        left_knee   = to_np(lm_front[25])
+        left_wrist = to_np(lm_front[15])
+        left_hip = to_np(lm_front[23])
+        left_knee = to_np(lm_front[25])
 
         # right side
-        hand_on_hips["right"]  = np.linalg.norm(right_wrist - right_hip) < 0.1
+        hand_on_hips["right"] = np.linalg.norm(right_wrist - right_hip) < 0.1
         hand_on_knees["right"] = (
             abs(right_wrist[1] - right_knee[1]) < 0.5 and right_wrist[1] >= right_hip[1]
         )
 
         # left side
-        hand_on_hips["left"]   = np.linalg.norm(left_wrist - left_hip) < 0.1
-        hand_on_knees["left"]  = (
+        hand_on_hips["left"] = np.linalg.norm(left_wrist - left_hip) < 0.1
+        hand_on_knees["left"] = (
             abs(left_wrist[1] - left_knee[1]) < 0.5 and left_wrist[1] >= left_hip[1]
         )
 
@@ -297,8 +301,12 @@ class ShoulderTracker:
                 if self.rep_min[s] is None or self.rep_max[s] is None:
                     self.rep_min[s] = ang
                     self.rep_max[s] = ang
+
+                # track both ends (FIX: rep_max must update too)
                 if ang < self.rep_min[s]:
                     self.rep_min[s] = ang
+                if ang > self.rep_max[s]:
+                    self.rep_max[s] = ang
 
                 # ----- update peak concentric velocity (PCV) during "up" phase -----
                 omega = ang_velocity[s]
@@ -315,9 +323,15 @@ class ShoulderTracker:
                 if ang > self.DOWN_TH:
                     # arm returned down -> rep complete
                     self.state[s] = "down"
+
                     if self.rep_min[s] is not None and self.rep_max[s] is not None:
                         rep_rom[s] = self.rep_max[s] - self.rep_min[s]
                         print(f"[{s}] New Rep ROM Detected: {rep_rom[s]:.2f}")
+
+                        # NEW: count rep and emit a one-frame pulse
+                        self.rep_count[s] += 1
+                        rep_counts[s] = self.rep_count[s]
+                        rep_event[s] = True
 
                     # freeze current rep's PCV into history
                     if self.current_rep_pcv[s] is not None:
@@ -339,12 +353,10 @@ class ShoulderTracker:
                             self.vel_window_reps[s].append(self.current_rep_pcv[s])
 
                             if len(self.vel_window_reps[s]) >= self.WINDOW_REPS:
-                                # close this velocity window
                                 v_mean = float(np.mean(self.vel_window_reps[s]))
                                 self.vel_window_means[s].append(v_mean)
                                 self.vel_window_reps[s].clear()
 
-                                # velocity loss (%) vs baseline PCV
                                 v_base = self.vel_baseline_pcv[s]
                                 if v_base is not None and v_base > 1e-6:
                                     vel_loss_val = 100.0 * (v_base - v_mean) / v_base
@@ -360,7 +372,7 @@ class ShoulderTracker:
                     self.rep_min[s], self.rep_max[s] = None, None
                     self.current_rep_pcv[s] = None
 
-        #  BASELINE & WINDOW (ROM, per side) 
+        # ---------- BASELINE & WINDOW (ROM, per side) ----------
         window_completed = {s: False for s in self.sides}
 
         for s in self.sides:
@@ -381,7 +393,7 @@ class ShoulderTracker:
                         print(f"[{s}] New ROM window mean: {w_mean:.2f} deg")
 
         # 2) compute ROM baseline stats and ROM-based fatigue logic from ROM window means
-        rom_fatigue_flag     = {s: False for s in self.sides}
+        rom_fatigue_flag = {s: False for s in self.sides}
         rom_fatigue_progress = {s: False for s in self.sides}
 
         for s in self.sides:
@@ -407,7 +419,7 @@ class ShoulderTracker:
 
                 drop_pct[s] = self._fatigue_drop_pct(baseline_val[s], current_val[s])
 
-        # ---------------- COMBINE ROM + VELOCITY INTO FATIGUE FLAGS ----------------
+        # ---------- COMBINE ROM + VELOCITY INTO FATIGUE FLAGS ----------
         for s in self.sides:
             vloss = vel_loss[s]
             if vloss is None:
@@ -434,4 +446,6 @@ class ShoulderTracker:
             hand_on_knees,
             ang_velocity,
             vel_loss,
+            rep_counts,  # NEW
+            rep_event,   # NEW
         )

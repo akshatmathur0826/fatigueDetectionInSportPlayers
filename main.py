@@ -1,14 +1,15 @@
-
-
 import time
 import os
 import json
 import platform
+import argparse
+
 import cv2  # pyright: ignore
 import numpy as np
 import depthai as dai  # pyright: ignore
 from mediapipe import solutions as mp_solutions  # pyright: ignore
 
+from logger import ExcelLoggerConfig, ExcelLogger
 from shoulder_module import ShoulderTracker
 from elbow_module import ElbowTracker
 from trunk_module import TrunkTracker                # FRONT VIEW: lateral lean
@@ -19,7 +20,25 @@ mp_pose = mp_solutions.pose
 mp_drawing = mp_solutions.drawing_utils
 DrawingSpec = mp_drawing.DrawingSpec
 
-# Global landmark groups 
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument(
+        "--no-avatar",
+        action="store_true",
+        help="Disable the avatar overlay + speech",
+    )
+    return p.parse_args()
+
+
+# -------------------- Thresholds (single source of truth) --------------------
+F_WARN = 0.20
+F_FAT = 0.40
+F_STOP = 0.60
+
+excel_logger = None
+
+# -------------------- Global landmark groups --------------------
 NUM_LM = len(mp_pose.PoseLandmark)
 
 RIGHT_INDICES = [lm.value for lm in mp_pose.PoseLandmark if lm.name.startswith("RIGHT_")]
@@ -37,32 +56,8 @@ RIGHT_SHOULDER_IDX = mp_pose.PoseLandmark.RIGHT_SHOULDER.value
 LEFT_ELBOW_IDX = mp_pose.PoseLandmark.LEFT_ELBOW.value
 RIGHT_ELBOW_IDX = mp_pose.PoseLandmark.RIGHT_ELBOW.value
 
-AVATAR_THRESHOLDS = [
-    ("STOP",     0.80, "Extreme fatigue detected. Stop immediately."),
-    ("FATIGUED", 0.65, "High fatigue detected. Reduce intensity."),
-    ("WARN",     0.45, "Fatigue increasing. Maintain good posture."),
-]
 
-
-# ---------- Sound helper ----------
-def play_buzzer():
-    wav_path = "buzzer.wav"
-    if not os.path.exists(wav_path):
-        print("\a")
-        return
-
-    system = platform.system()
-    if system == "Darwin":  # macOS
-        os.system(f"afplay '{wav_path}' &")
-    elif system == "Windows":
-        import winsound
-        winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_ASYNC)
-    else:
-        if os.system(f"aplay '{wav_path}' >/dev/null 2>&1 &") != 0:
-            os.system(f"paplay '{wav_path}' >/dev/null 2>&1 &")
-
-
-#Fatigue severity & color helpers
+# -------------------- Fatigue severity & color helpers --------------------
 def severity_to_color(severity: int):
     if severity <= 0:
         return (0, 255, 0)       # green
@@ -95,7 +90,117 @@ def trunk_severity_from_comp(trunk_lat_comp: bool, trunk_flex_comp: bool) -> int
     return 3 if (trunk_lat_comp or trunk_flex_comp) else 0
 
 
-# ---------- Depth helpers ----------
+# -------------------- Health bar helpers (green -> yellow -> orange -> red) --------------------
+def _clip01(x: float) -> float:
+    return max(0.0, min(1.0, float(x)))
+
+
+def _lerp_int(a: int, b: int, t: float) -> int:
+    return int(round(a + (b - a) * t))
+
+
+def fatigue_to_bgr(F: float) -> tuple[int, int, int]:
+    F = _clip01(F)
+
+    green = (0, 255, 0)
+    yellow = (0, 255, 255)
+    orange = (0, 165, 255)
+    red = (0, 0, 255)
+
+    if F < F_WARN:
+        t = (F / max(F_WARN, 1e-6))
+        return (
+            _lerp_int(green[0], yellow[0], t),
+            _lerp_int(green[1], yellow[1], t),
+            _lerp_int(green[2], yellow[2], t),
+        )
+    if F < F_FAT:
+        t = (F - F_WARN) / max((F_FAT - F_WARN), 1e-6)
+        return (
+            _lerp_int(yellow[0], orange[0], t),
+            _lerp_int(yellow[1], orange[1], t),
+            _lerp_int(yellow[2], orange[2], t),
+        )
+    if F < F_STOP:
+        t = (F - F_FAT) / max((F_STOP - F_FAT), 1e-6)
+        return (
+            _lerp_int(orange[0], red[0], t),
+            _lerp_int(orange[1], red[1], t),
+            _lerp_int(orange[2], red[2], t),
+        )
+    return red
+
+
+class FatigueSmoother:
+    def __init__(self, alpha_up: float = 0.25, alpha_down_active: float = 0.02, alpha_down_rest: float = 0.08):
+        self.F = 0.0
+        self.alpha_up = float(alpha_up)
+        self.alpha_down_active = float(alpha_down_active)
+        self.alpha_down_rest = float(alpha_down_rest)
+
+    def update(self, raw_F: float, is_resting: bool) -> float:
+        raw_F = _clip01(raw_F)
+
+        if raw_F >= self.F:
+            a = self.alpha_up
+        else:
+            a = self.alpha_down_rest if is_resting else self.alpha_down_active
+
+        self.F = self.F + a * (raw_F - self.F)
+        self.F = _clip01(self.F)
+        return self.F
+
+
+def draw_health_bar(
+    frame: np.ndarray,
+    F_bar: float,
+    x: int = 10,
+    y: int = 55,
+    w: int = 360,
+    h: int = 18,
+    label: str = "Health",
+):
+    """
+    Draws a 'health' bar that decreases as fatigue increases.
+    - fill proportion = health = (1 - F_bar)
+    - color = gradient green->yellow->orange->red based on fatigue
+    """
+    F_bar = _clip01(F_bar)
+    health = 1.0 - F_bar
+
+    cv2.rectangle(frame, (x, y), (x + w, y + h), (30, 30, 30), -1)
+    cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 0, 0), 2)
+
+    for thr in (F_WARN, F_FAT, F_STOP):
+        tx = x + int(w * (1.0 - thr))
+        cv2.line(frame, (tx, y), (tx, y + h), (0, 0, 0), 1)
+
+    fill_w = int(w * health)
+    if fill_w > 0:
+        color = fatigue_to_bgr(F_bar)
+        cv2.rectangle(frame, (x, y), (x + fill_w, y + h), color, -1)
+
+    pct = int(round(health * 100.0))
+    txt = f"{label}: {pct:3d}%"
+    cv2.putText(frame, txt, (x, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 2)
+    cv2.putText(frame, txt, (x, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
+
+
+def is_resting_from_vel(shoulder_ang_velocity, elbow_ang_velocity, vel_thresh_deg_s: float = 15.0) -> bool:
+    vals = []
+    for side in ("left", "right"):
+        v1 = shoulder_ang_velocity.get(side, None) if shoulder_ang_velocity is not None else None
+        v2 = elbow_ang_velocity.get(side, None) if elbow_ang_velocity is not None else None
+        if v1 is not None:
+            vals.append(abs(float(v1)))
+        if v2 is not None:
+            vals.append(abs(float(v2)))
+    if len(vals) == 0:
+        return False
+    return max(vals) < float(vel_thresh_deg_s)
+
+
+# -------------------- Depth helpers --------------------
 def depth_at_uv(depth_frame: np.ndarray, u: int, v: int, r: int = 2) -> float | None:
     """Median depth in patch around (u,v), ignoring zeros."""
     h, w = depth_frame.shape[:2]
@@ -119,12 +224,11 @@ def depth_to_meters(depth_val: float, depth_frame: np.ndarray) -> float:
     return depth_val
 
 
-#  Kalman filter (depth z only, meters)
+# -------------------- Kalman filter (depth z only, meters) --------------------
 class KalmanDepth1D_M:
     """Constant-velocity Kalman filter for depth z in meters. State x=[z, vz]^T."""
-
     def __init__(self, z0_m: float = 0.0):
-        self.x = np.array([[z0_m], [0.0]], dtype=np.float32)  # z (m), vz (m/s)
+        self.x = np.array([[z0_m], [0.0]], dtype=np.float32)
         self.P = np.eye(2, dtype=np.float32) * 1.0
 
         self.q_z = 5e-5
@@ -133,10 +237,10 @@ class KalmanDepth1D_M:
         self.last_t: float | None = None
 
     def predict(self, dt: float) -> None:
-        F = np.array([[1.0, dt], [0.0, 1.0]], dtype=np.float32)
+        Fm = np.array([[1.0, dt], [0.0, 1.0]], dtype=np.float32)
         Q = np.array([[self.q_z, 0.0], [0.0, self.q_v]], dtype=np.float32) * max(dt, 1e-3)
-        self.x = F @ self.x
-        self.P = F @ self.P @ F.T + Q
+        self.x = Fm @ self.x
+        self.P = Fm @ self.P @ Fm.T + Q
 
     def update(self, z_meas_m: float, R: float) -> None:
         H = np.array([[1.0, 0.0]], dtype=np.float32)
@@ -174,7 +278,7 @@ class KalmanDepth1D_M:
 _joint_kf: dict[int, KalmanDepth1D_M] = {}
 
 
-#Intrinsics + backprojection
+# -------------------- Intrinsics + backprojection --------------------
 def try_get_intrinsics_from_start_handle(start_handle, w: int, h: int):
     if start_handle is None or not hasattr(start_handle, "readCalibration"):
         return None
@@ -207,7 +311,7 @@ def backproject_uv_to_xyz(u: int, v: int, z_m: float, K: np.ndarray) -> np.ndarr
     return np.array([X, Y, float(z_m)], dtype=np.float32)
 
 
-# Side drawing helper (RIGHT-only, colored by severity) 
+# -------------------- Side drawing helper (RIGHT-only, colored by severity) --------------------
 def draw_side_right_only(
     frame_side: np.ndarray,
     results_side,
@@ -218,12 +322,10 @@ def draw_side_right_only(
     trunk_flex_delta_mean,
     trunk_flex_sd_ratio,
 ):
-    # slightly smaller font vs original
     FONT = cv2.FONT_HERSHEY_SIMPLEX
     FS = 0.70
     TH = 2
 
-    # text overlays
     y = 40
     if trunk_flex_angle is not None and trunk_flex_base is not None:
         cv2.putText(
@@ -260,11 +362,9 @@ def draw_side_right_only(
             2,
         )
 
-    # right-only skeleton
     if results_side is None or not results_side.pose_landmarks:
         return
 
-    # landmarks: right visible, others invisible
     landmark_drawing_spec_side = {}
     for idx in range(NUM_LM):
         if idx in RIGHT_SET:
@@ -272,7 +372,6 @@ def draw_side_right_only(
         else:
             landmark_drawing_spec_side[idx] = DrawingSpec(color=(0, 0, 0), thickness=0, circle_radius=0)
 
-    # right-right connections only
     right_connections = []
     connection_drawing_spec_side = {}
     for conn in mp_pose.POSE_CONNECTIONS:
@@ -297,7 +396,11 @@ def draw_side_right_only(
     )
 
 
-def main():
+def main(avatar_enabled: bool = True):
+    global excel_logger
+
+    avatar_enabled = bool(avatar_enabled)
+
     start_time: float | None = None
     shoulder_tracker: ShoulderTracker | None = None
     elbow_tracker: ElbowTracker | None = None
@@ -307,15 +410,21 @@ def main():
     prev_shoulder_fatigue = {"left": False, "right": False}
 
     # Avatar (picture-in-picture)
-    # - Lazy init AFTER the OpenCV windows are created and we have started receiving frames.
-    # - Always visible (idle frame) even when not speaking.
     avatar: AvatarRenderer | None = None
     avatar_ready = False
     avatar_last_state: str | None = None
     avatar_init_time: float | None = None
 
+    # ---- FIX: separate smoothers ----
+    fatigue_smoother_ui = FatigueSmoother(alpha_up=0.25, alpha_down_active=0.02, alpha_down_rest=0.08)
+    fatigue_smoother_avatar = FatigueSmoother(alpha_up=0.55, alpha_down_active=0.02, alpha_down_rest=0.10)
+
+    # ---- NEW: sticky fatigue + sticky stage (never decreases) ----
+    F_sticky = 0.0   # fatigue never goes down
+    stage_idx = 0    # 0=OK, 1=WARN, 2=FATIGUED, 3=STOP
+
     # Side camera (webcam) on RIGHT side
-    cap_side = cv2.VideoCapture(0)  # change index if needed
+    cap_side = cv2.VideoCapture(1)
     cap_side.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
     cap_side.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
     cap_side.set(cv2.CAP_PROP_FPS, 30)
@@ -338,7 +447,6 @@ def main():
         min_tracking_confidence=0.5,
     )
 
-    # Depth indices (for metric_points on front)
     needed_depth_idxs = {
         mp_pose.PoseLandmark.LEFT_SHOULDER.value,
         mp_pose.PoseLandmark.RIGHT_SHOULDER.value,
@@ -357,13 +465,13 @@ def main():
 
     cv2.namedWindow(WIN_FRONT, cv2.WINDOW_NORMAL)
     cv2.namedWindow(WIN_SIDE, cv2.WINDOW_NORMAL)
+
+    # used for lazy init; when avatar is disabled at launch it can still be enabled later via 'A'
     avatar_init_time = time.time()
 
-    # Keep display reasonable; huge upscales can starve side cam processing
     FRONT_DISPLAY_W, FRONT_DISPLAY_H = 1920, 1080
     SIDE_DISPLAY_W, SIDE_DISPLAY_H = 960, 540
 
-    # Side cached each loop
     frame_side = None
     results_side = None
     lm_side = None
@@ -386,7 +494,15 @@ def main():
         try:
             while p.isRunning():
                 now = time.time()
-                if (not avatar_ready) and (avatar_init_time is not None) and ((now - avatar_init_time) > 1.5) and (start_time is not None):
+
+                # Lazy avatar init (only if enabled)
+                if (
+                    avatar_enabled
+                    and (not avatar_ready)
+                    and (avatar_init_time is not None)
+                    and ((now - avatar_init_time) > 1.5)
+                    and (start_time is not None)
+                ):
                     try:
                         avatar = AvatarRenderer(
                             root=os.path.dirname(os.path.abspath(__file__)),
@@ -395,13 +511,11 @@ def main():
                         avatar_ready = True
                         avatar_last_state = None
                         avatar.speak_async("Get set. Focus up..")
-
                     except Exception as e:
                         if (now - last_print) > 2.0:
                             print("[warn] avatar init failed:", e)
 
-
-                # 1) SIDE CAM ALWAYS (grab latest to avoid stale buffering)
+                # 1) SIDE CAM ALWAYS
                 cap_side.grab()
                 ret_s, frame_side = cap_side.retrieve()
 
@@ -428,15 +542,17 @@ def main():
                     trunk_flex_angle = trunk_flex_base = trunk_flex_delta_mean = trunk_flex_sd_ratio = None
                     trunk_flex_comp = False
 
-                # 2) OAK FRAME (drives front processing)
+                # 2) OAK FRAME
                 msg = q_rgbd.tryGet()
                 if msg is None:
-                    # Show side even when OAK misses
+                    # If avatar is disabled, also disable fatigue coloring on pose
+                    joint_sev_for_side_draw = None if (not avatar_enabled) else None  # no severity available in this path anyway
+
                     if frame_side is not None:
                         draw_side_right_only(
                             frame_side,
                             results_side,
-                            joint_severity=None,
+                            joint_severity=joint_sev_for_side_draw,
                             trunk_flex_angle=trunk_flex_angle,
                             trunk_flex_base=trunk_flex_base,
                             trunk_flex_comp=trunk_flex_comp,
@@ -447,11 +563,19 @@ def main():
                         cv2.imshow(WIN_SIDE, side_show)
 
                     key = cv2.waitKey(1) & 0xFF
+
+                    # Toggle avatar (runtime) + fatigue coloring
+                    if key in (ord("a"), ord("A")):
+                        avatar_enabled = not avatar_enabled
+                        print(f"[ui] Avatar {'ENABLED' if avatar_enabled else 'DISABLED'}")
+                        if avatar_enabled and (not avatar_ready):
+                            avatar_init_time = now - 2.0  # trigger lazy init next loop (once start_time exists)
+
                     if key in (27, ord("q")):
                         break
                     continue
 
-                # FIRST RGBD frame: initialize trackers with aligned start_time
+                # FIRST RGBD frame
                 if start_time is None:
                     start_time = now
                     shoulder_tracker = ShoulderTracker(start_time)
@@ -460,7 +584,11 @@ def main():
                     trunk_flex_tracker = TrunkFlexTracker(start_time)
                     print("[init] start_time set on first RGBD frame")
 
-                    # align side baseline immediately using current lm_side
+                    excel_logger = ExcelLogger(
+                        start_time_s=start_time,
+                        cfg=ExcelLoggerConfig(out_dir="logs", flush_every_n_rows=60),
+                    )
+
                     (
                         trunk_flex_angle,
                         trunk_flex_base,
@@ -475,7 +603,6 @@ def main():
                 assert trunk_lat_tracker is not None
                 assert trunk_flex_tracker is not None
 
-                # Extract frames
                 rgb_msg = msg.getRGBFrame()
                 rgb_frame = rgb_msg.getCvFrame() if hasattr(rgb_msg, "getCvFrame") else rgb_msg
 
@@ -484,30 +611,16 @@ def main():
 
                 h, w = rgb_frame.shape[:2]
 
-                # Best-effort intrinsics
                 if intrinsics_K is None:
                     intrinsics_K = try_get_intrinsics_from_start_handle(start_handle, w, h)
 
                 if now - last_print > 2.0:
-                    # print(
-                    #     "RGB:", rgb_frame.shape,
-                    #     "DEPTH:", depth.shape,
-                    #     "dtype:", depth.dtype,
-                    #     "K:", "OK" if intrinsics_K is not None else "None",
-                    #     "elapsed:", f"{(now - start_time):.2f}s",
-                    #     "| SIDE:",
-                    #     cap_side.get(cv2.CAP_PROP_FRAME_WIDTH),
-                    #     cap_side.get(cv2.CAP_PROP_FRAME_HEIGHT),
-                    #     cap_side.get(cv2.CAP_PROP_FPS),
-                    # )
                     last_print = now
 
-                # FRONT view pose (OAK RGB) 
                 rgb_for_mp = cv2.cvtColor(rgb_frame, cv2.COLOR_BGR2RGB)
                 results_front = pose_front.process(rgb_for_mp)
                 lm_front = results_front.pose_landmarks.landmark if results_front.pose_landmarks else None
 
-                # Build metric_points dict[idx] = [X,Y,Z] meters (optional) 
                 metric_points: dict[int, np.ndarray] = {}
                 if lm_front is not None:
                     t = time.time()
@@ -532,7 +645,6 @@ def main():
                         if intrinsics_K is not None and meas_valid:
                             metric_points[idx] = backproject_uv_to_xyz(u, v, z_filt_m, intrinsics_K)
 
-                # ShoulderTracker (front, uses metric_points if available)
                 (
                     abduction_angles,
                     baseline_val,
@@ -546,13 +658,14 @@ def main():
                     hand_on_knees,
                     ang_velocity,
                     vel_loss,
+                    rep_counts,
+                    rep_event
                 ) = shoulder_tracker.process_front_landmarks(
                     lm_front,
                     rgb_frame.shape,
                     metric_points=metric_points if len(metric_points) > 0 else None,
                 )
 
-                # ElbowTracker (front, 2D only)
                 (
                     elbow_angles,
                     elbow_baseline_val,
@@ -565,7 +678,6 @@ def main():
                     elbow_vel_loss,
                 ) = elbow_tracker.process_front_landmarks(lm_front, rgb_frame.shape)
 
-                # Trunk lateral (front)
                 (
                     trunk_lat_angle,
                     trunk_lat_base,
@@ -577,17 +689,15 @@ def main():
                     metric_points=metric_points if len(metric_points) > 0 else None,
                 )
 
-                # ---- buzzer on first onset (shoulders only) ----
                 for side in ("left", "right"):
                     if fatigue_flag[side] and not prev_shoulder_fatigue[side]:
                         print(f"[{side}] Shoulder fatigue detected -> BUZZER")
-                        play_buzzer()
                     prev_shoulder_fatigue[side] = fatigue_flag[side]
 
-                # ---- GLOBAL JOINT SEVERITY MAP (shoulder + elbow + trunk) ----
+                # We still compute severity for logic/logging, but we will NOT use it for drawing
+                # when avatar is disabled.
                 joint_severity = [0] * NUM_LM
 
-                # shoulders
                 joint_severity[LEFT_SHOULDER_IDX] = max(
                     joint_severity[LEFT_SHOULDER_IDX],
                     shoulder_severity_for_side("left", fatigue_flag, fatigue_progress_flag, extreme_fatigue),
@@ -597,7 +707,6 @@ def main():
                     shoulder_severity_for_side("right", fatigue_flag, fatigue_progress_flag, extreme_fatigue),
                 )
 
-                # elbows
                 joint_severity[LEFT_ELBOW_IDX] = max(
                     joint_severity[LEFT_ELBOW_IDX],
                     elbow_severity_for_side("left", elbow_fatigue_flag, elbow_fatigue_progress_flag),
@@ -607,12 +716,10 @@ def main():
                     elbow_severity_for_side("right", elbow_fatigue_flag, elbow_fatigue_progress_flag),
                 )
 
-                # trunk
                 trunk_sev = trunk_severity_from_comp(trunk_lat_comp, trunk_flex_comp)
                 for idx in TRUNK_INDICES:
                     joint_severity[idx] = max(joint_severity[idx], trunk_sev)
 
-                # ---- Overall fatigue/health (shoulders + trunk only; same as your pattern) ----
                 def norm_clip(val, max_val):
                     if val is None:
                         return 0.0
@@ -640,6 +747,7 @@ def main():
                 if (trunk_lat_delta_mean is not None) and (trunk_lat_tracker.angle_delta_deg > 0):
                     lat_mag = abs(trunk_lat_delta_mean) / trunk_lat_tracker.angle_delta_deg
                     lat_mag_score = max(0.0, min(1.0, lat_mag / 2.0))
+
                 lat_flag_score = 1.0 if trunk_lat_comp else 0.0
                 trunk_lat_score = 0.7 * lat_mag_score + 0.3 * lat_flag_score
 
@@ -647,34 +755,60 @@ def main():
                 if (trunk_flex_delta_mean is not None) and (trunk_flex_tracker.angle_delta_deg > 0):
                     flex_mag = abs(trunk_flex_delta_mean) / trunk_flex_tracker.angle_delta_deg
                     flex_mag_score = max(0.0, min(1.0, flex_mag / 2.0))
+
                 flex_flag_score = 1.0 if trunk_flex_comp else 0.0
                 trunk_flex_score = 0.7 * flex_mag_score + 0.3 * flex_flag_score
 
                 trunk_score = max(trunk_lat_score, trunk_flex_score)
 
-                F = 0.6 * shoulder_score + 0.4 * trunk_score
-                F = max(0.0, min(1.0, F))
-                # -------- Avatar speech trigger (event-driven) --------
-                # -------- Avatar state machine (edge-triggered) --------
-                if avatar_ready:
-                    for state, threshold, text in AVATAR_THRESHOLDS:
-                        if F >= threshold:
-                            if avatar_last_state != state:
-                                avatar.speak_async(text)
-                                avatar_last_state = state
-                            break
-                        if F < 0.35:
-                            avatar_last_state = None
+                elbow_side_scores = {}
+                for side in ("left", "right"):
+                    elb_rom_score = norm_clip(elbow_drop_pct[side], 20.0)
+                    elb_vel_score = norm_clip(elbow_vel_loss[side], 40.0)
 
+                    if elbow_fatigue_progress_flag[side]:
+                        elb_stage = 0.6
+                    elif elbow_fatigue_flag[side]:
+                        elb_stage = 0.3
+                    else:
+                        elb_stage = 0.0
 
-                # ==========================================================
-                # 3) FRONT WRITINGS (restored, slightly smaller)
-                # ==========================================================
+                    elbow_side_scores[side] = (0.50 * elb_vel_score + 0.35 * elb_rom_score + 0.15 * elb_stage)
+                elbow_score = max(elbow_side_scores["left"], elbow_side_scores["right"])
+
+                upper_limb_score = 0.7 * shoulder_score + 0.3 * elbow_score
+                raw_F = _clip01(0.65 * upper_limb_score + 0.35 * trunk_score)
+
+                resting = is_resting_from_vel(ang_velocity, elbow_ang_velocity, vel_thresh_deg_s=15.0)
+                _ = fatigue_smoother_ui.update(raw_F, is_resting=resting)      # keep if you want later
+                F_avatar = fatigue_smoother_avatar.update(raw_F, is_resting=resting)
+
+                # -------------------- STICKY: health never goes up, avatar never de-escalates --------------------
+                F_sticky = max(F_sticky, float(F_avatar))
+                F = F_sticky  # use this for BOTH health bar + avatar
+
+                new_stage = 0
+                if F >= F_STOP:
+                    new_stage = 3
+                elif F >= F_FAT:
+                    new_stage = 2
+                elif F >= F_WARN:
+                    new_stage = 1
+
+                if avatar_enabled and avatar_ready and avatar is not None and (new_stage > stage_idx):
+                    if new_stage == 1:
+                        avatar.speak_async("Fatigue increasing. Try to maintain good posture.")
+                    elif new_stage == 2:
+                        avatar.speak_async("High fatigue detected. Reduce intensity.")
+                    elif new_stage == 3:
+                        avatar.speak_async("Extreme fatigue detected. Stop immediately.")
+                    stage_idx = new_stage
+                # -----------------------------------------------------------------------------------------------
+
                 FONT = cv2.FONT_HERSHEY_SIMPLEX
                 elapsed = time.time() - start_time
                 h_f, w_f = rgb_frame.shape[:2]
 
-                # Baseline countdown
                 if elapsed < 5:
                     msg_txt = f"Starting baseline in {5 - int(elapsed)}s..."
                     (tw, _), _ = cv2.getTextSize(msg_txt, FONT, 0.95, 2)
@@ -688,7 +822,28 @@ def main():
                         2,
                     )
 
-                # Shoulder/Elbow blocks
+                draw_health_bar(rgb_frame, F_bar=F, x=10, y=55, w=360, h=18, label="Health")
+
+                # Avatar ON/OFF indicator
+                cv2.putText(
+                    rgb_frame,
+                    f"Avatar: {'ON' if avatar_enabled else 'OFF'} (press A)",
+                    (10, 95),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (0, 0, 0),
+                    2,
+                )
+                cv2.putText(
+                    rgb_frame,
+                    f"Avatar: {'ON' if avatar_enabled else 'OFF'} (press A)",
+                    (10, 95),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (255, 255, 255),
+                    1,
+                )
+
                 x_left = 10
                 x_right = max(10, w_f // 2 + 20)
                 y_left = 120
@@ -698,23 +853,6 @@ def main():
                 TH = 2
 
                 def draw_shoulder_block(side, label, x, y):
-                    if abduction_angles[side] is not None:
-                        cv2.putText(rgb_frame, f"{label} Abd: {abduction_angles[side]:5.1f} deg", (x, y),
-                                    FONT, FS, (0, 150, 0), TH)
-                        y += line_h
-                    if baseline_val[side] is not None:
-                        cv2.putText(rgb_frame, f"{label} Base ROM: {baseline_val[side]:4.1f}", (x, y),
-                                    FONT, FS, (150, 150, 0), TH)
-                        y += line_h
-                    if current_val[side] is not None:
-                        cv2.putText(rgb_frame, f"{label} Cur ROM: {current_val[side]:4.1f}", (x, y),
-                                    FONT, FS, (20, 20, 20), TH)
-                        y += line_h
-                    if drop_pct[side] is not None:
-                        cv2.putText(rgb_frame, f"{label} ROM Drop: {drop_pct[side]:4.1f}%", (x, y),
-                                    FONT, FS, (0, 100, 200), TH)
-                        y += line_h
-
                     cv2.putText(
                         rgb_frame,
                         f"{label} Base reps: {baseline_counts[side]}/{shoulder_tracker.BASELINE_REPS}",
@@ -726,75 +864,21 @@ def main():
                     )
                     y += line_h
 
-                    if ang_velocity[side] is not None:
-                        cv2.putText(rgb_frame, f"{label} AngVel: {ang_velocity[side]:6.1f} deg/s", (x, y),
-                                    FONT, FS, (200, 0, 200), TH)
-                        y += line_h
-                    if vel_loss[side] is not None:
-                        cv2.putText(rgb_frame, f"{label} VelLoss: {vel_loss[side]:4.1f}%", (x, y),
-                                    FONT, FS, (100, 0, 200), TH)
-                        y += line_h
-
-                    if fatigue_flag[side] and not fatigue_progress_flag[side]:
-                        cv2.putText(rgb_frame, f"{label} Fatigue building...", (x, y),
-                                    FONT, FS, (0, 200, 200), TH)
-                        y += line_h
-                    if fatigue_progress_flag[side]:
-                        cv2.putText(rgb_frame, f"{label} Fatigue worsening...", (x, y),
-                                    FONT, FS, (0, 140, 255), TH)
-                        y += line_h
-                    if extreme_fatigue[side]:
-                        cv2.putText(rgb_frame, f"{label} Extreme posture", (x, y),
-                                    FONT, FS, (0, 0, 180), TH)
-                        y += line_h
+                    # if fatigue_flag[side] and not fatigue_progress_flag[side]:
+                    #     cv2.putText(rgb_frame, f"{label} Fatigue building...", (x, y),
+                    #                 FONT, FS, (0, 200, 200), TH)
+                    #     y += line_h
+                    # if fatigue_progress_flag[side]:
+                    #     cv2.putText(rgb_frame, f"{label} Fatigue worsening...", (x, y),
+                    #                 FONT, FS, (0, 140, 255), TH)
+                    #     y += line_h
+                    # if extreme_fatigue[side]:
+                    #     cv2.putText(rgb_frame, f"{label} Extreme posture", (x, y),
+                    #                 FONT, FS, (0, 0, 180), TH)
+                    #     y += line_h
                     return y
 
                 def draw_elbow_block(side, label, x, y):
-                    if elbow_angles[side] is not None:
-                        cv2.putText(rgb_frame, f"{label} Elb: {elbow_angles[side]:5.1f} deg", (x, y),
-                                    FONT, FS, (40, 40, 40), TH)
-                        y += line_h
-                    if elbow_baseline_val[side] is not None:
-                        cv2.putText(rgb_frame, f"{label} Elb Base ROM: {elbow_baseline_val[side]:4.1f}", (x, y),
-                                    FONT, FS, (150, 150, 0), TH)
-                        y += line_h
-                    if elbow_current_val[side] is not None:
-                        cv2.putText(rgb_frame, f"{label} Elb Cur ROM: {elbow_current_val[side]:4.1f}", (x, y),
-                                    FONT, FS, (20, 20, 20), TH)
-                        y += line_h
-                    if elbow_drop_pct[side] is not None:
-                        cv2.putText(rgb_frame, f"{label} Elb ROM Drop: {elbow_drop_pct[side]:4.1f}%", (x, y),
-                                    FONT, FS, (0, 100, 200), TH)
-                        y += line_h
-
-                    cv2.putText(
-                        rgb_frame,
-                        f"{label} Elb Base reps: {elbow_baseline_counts[side]}/{elbow_tracker.BASELINE_REPS}",
-                        (x, y),
-                        FONT,
-                        FS,
-                        (0, 140, 255),
-                        TH,
-                    )
-                    y += line_h
-
-                    if elbow_ang_velocity[side] is not None:
-                        cv2.putText(rgb_frame, f"{label} Elb AngVel: {elbow_ang_velocity[side]:6.1f} deg/s", (x, y),
-                                    FONT, FS, (200, 0, 200), TH)
-                        y += line_h
-                    if elbow_vel_loss[side] is not None:
-                        cv2.putText(rgb_frame, f"{label} Elb VelLoss: {elbow_vel_loss[side]:4.1f}%", (x, y),
-                                    FONT, FS, (100, 0, 200), TH)
-                        y += line_h
-
-                    if elbow_fatigue_flag[side] and not elbow_fatigue_progress_flag[side]:
-                        cv2.putText(rgb_frame, f"{label} Elb fatigue building...", (x, y),
-                                    FONT, FS, (0, 200, 200), TH)
-                        y += line_h
-                    if elbow_fatigue_progress_flag[side]:
-                        cv2.putText(rgb_frame, f"{label} Elb fatigue worsening...", (x, y),
-                                    FONT, FS, (0, 140, 255), TH)
-                        y += line_h
                     return y
 
                 yL = draw_shoulder_block("left", "L", x_left, y_left)
@@ -802,52 +886,61 @@ def main():
                 draw_elbow_block("left", "L", x_left, yL + 10)
                 draw_elbow_block("right", "R", x_right, yR + 10)
 
-                # Trunk lateral overlay (front)
                 y_trunk = h_f - 70
                 x_trunk = 10
-                if trunk_lat_angle is not None and trunk_lat_base is not None:
-                    cv2.putText(
-                        rgb_frame,
-                        f"Lat trunk: {trunk_lat_angle:4.1f} deg (base {trunk_lat_base:4.1f})",
-                        (x_trunk, y_trunk),
-                        FONT,
-                        0.60,
-                        (0, 0, 0),
-                        2,
-                    )
-                    y_trunk += 22
-                if trunk_lat_delta_mean is not None and trunk_lat_sd_ratio is not None:
-                    cv2.putText(
-                        rgb_frame,
-                        f"Lat mean: {abs(trunk_lat_delta_mean):4.1f}  SD ratio: {trunk_lat_sd_ratio:4.2f}",
-                        (x_trunk, y_trunk),
-                        FONT,
-                        0.60,
-                        (0, 0, 0),
-                        2,
-                    )
-                    y_trunk += 22
-                if trunk_lat_comp:
-                    cv2.putText(
-                        rgb_frame,
-                        "Trunk comp: lateral lean",
-                        (x_trunk, y_trunk),
-                        FONT,
-                        0.65,
-                        (0, 0, 200),
-                        2,
-                    )
+                # if trunk_lat_angle is not None and trunk_lat_base is not None:
+                #     cv2.putText(
+                #         rgb_frame,
+                #         f"Lat trunk: {trunk_lat_angle:4.1f} deg (base {trunk_lat_base:4.1f})",
+                #         (x_trunk, y_trunk),
+                #         FONT,
+                #         0.60,
+                #         (0, 0, 0),
+                #         2,
+                #     )
+                #     y_trunk += 22
+                # if trunk_lat_delta_mean is not None and trunk_lat_sd_ratio is not None:
+                #     cv2.putText(
+                #         rgb_frame,
+                #         f"Lat mean: {abs(trunk_lat_delta_mean):4.1f}  SD ratio: {trunk_lat_sd_ratio:4.2f}",
+                #         (x_trunk, y_trunk),
+                #         FONT,
+                #         0.60,
+                #         (0, 0, 0),
+                #         2,
+                #     )
+                #     y_trunk += 22
+                # if trunk_lat_comp:
+                #     cv2.putText(
+                #         rgb_frame,
+                #         "Trunk comp: lateral lean",
+                #         (x_trunk, y_trunk),
+                #         FONT,
+                #         0.65,
+                #         (0, 0, 200),
+                #         2,
+                #     )
 
-                # ---------- DRAW LANDMARKS ON FRONT VIEW (per-connection severity) ----------
+                # -------------------- FRONT POSE DRAWING --------------------
+                # If avatar is disabled => DO NOT use fatigue colors on the pose.
                 if results_front.pose_landmarks:
                     landmark_spec = DrawingSpec(color=(50, 50, 50), thickness=1, circle_radius=1)
-                    connection_drawing_spec = {}
-                    for conn in mp_pose.POSE_CONNECTIONS:
-                        a, b = conn
-                        sev = max(joint_severity[a], joint_severity[b])
-                        color = severity_to_color(sev)
-                        thickness = 2 + sev
-                        connection_drawing_spec[conn] = DrawingSpec(color=color, thickness=thickness, circle_radius=0)
+
+                    if not avatar_enabled:
+                        # Neutral (no fatigue/no-fatigue distinction)
+                        connection_drawing_spec = {}
+                        neutral = DrawingSpec(color=(80, 80, 80), thickness=2, circle_radius=0)
+                        for conn in mp_pose.POSE_CONNECTIONS:
+                            connection_drawing_spec[conn] = neutral
+                    else:
+                        # Fatigue colorized
+                        connection_drawing_spec = {}
+                        for conn in mp_pose.POSE_CONNECTIONS:
+                            a, b = conn
+                            sev = max(joint_severity[a], joint_severity[b])
+                            color = severity_to_color(sev)
+                            thickness = 2 + sev
+                            connection_drawing_spec[conn] = DrawingSpec(color=color, thickness=thickness, circle_radius=0)
 
                     mp_drawing.draw_landmarks(
                         rgb_frame,
@@ -856,15 +949,14 @@ def main():
                         landmark_drawing_spec=landmark_spec,
                         connection_drawing_spec=connection_drawing_spec,
                     )
+                # ------------------------------------------------------------
 
-                # ==========================================================
-                # 4) SIDE WRITINGS + RIGHT-only skeleton (restored)
-                # ==========================================================
                 if frame_side is not None:
+                    # If avatar is disabled => no fatigue coloring in side pose either
                     draw_side_right_only(
                         frame_side,
                         results_side,
-                        joint_severity=joint_severity,
+                        joint_severity=(joint_severity if avatar_enabled else None),
                         trunk_flex_angle=trunk_flex_angle,
                         trunk_flex_base=trunk_flex_base,
                         trunk_flex_comp=trunk_flex_comp,
@@ -872,9 +964,8 @@ def main():
                         trunk_flex_sd_ratio=trunk_flex_sd_ratio,
                     )
 
-                if avatar_ready:
-                    avatar_frame = avatar.get_frame() 
-
+                if avatar_enabled and avatar_ready and avatar is not None:
+                    avatar_frame = avatar.get_frame()
                     if avatar_frame is not None:
                         AVATAR_W, AVATAR_H = 120, 120
                         PAD = 10
@@ -887,26 +978,32 @@ def main():
                         x0 = max(0, w0 - AVATAR_W - PAD)
                         y0 = max(0, h0 - AVATAR_H - PAD)
 
-                        roi = rgb_frame[y0:y0+AVATAR_H, x0:x0+AVATAR_W]
+                        roi = rgb_frame[y0:y0 + AVATAR_H, x0:x0 + AVATAR_W]
 
                         if avatar_small.shape[2] == 4:
                             alpha = avatar_small[:, :, 3].astype(np.float32) / 255.0
-                            alpha = alpha[..., None]  # (H,W,1)
+                            alpha = alpha[..., None]
 
                             fg = avatar_small[:, :, :3].astype(np.float32)
                             bg = roi.astype(np.float32)
 
                             blended = fg * alpha + bg * (1.0 - alpha)
-                            rgb_frame[y0:y0+AVATAR_H, x0:x0+AVATAR_W] = blended.astype(np.uint8)
+                            rgb_frame[y0:y0 + AVATAR_H, x0:x0 + AVATAR_W] = blended.astype(np.uint8)
                         else:
-                            # fallback (no alpha): hard paste
-                            rgb_frame[y0:y0+AVATAR_H, x0:x0+AVATAR_W] = avatar_small
+                            rgb_frame[y0:y0 + AVATAR_H, x0:x0 + AVATAR_W] = avatar_small
 
+                rep_txt = f"Reps  L:{rep_counts['left']}  R:{rep_counts['right']}"
+                (font_w, _), _ = cv2.getTextSize(rep_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.75, 2)
 
+                pad = 10
+                x_rep = w_f - font_w - pad
+                y_rep = 35
 
+                cv2.putText(rgb_frame, rep_txt, (x_rep, y_rep),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 0), 3)
+                cv2.putText(rgb_frame, rep_txt, (x_rep, y_rep),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2)
 
-
-                # SHOW (resize frames for display)
                 front_show = cv2.resize(rgb_frame, (FRONT_DISPLAY_W, FRONT_DISPLAY_H), interpolation=cv2.INTER_LINEAR)
                 cv2.imshow(WIN_FRONT, front_show)
 
@@ -915,8 +1012,59 @@ def main():
                     cv2.imshow(WIN_SIDE, side_show)
 
                 key = cv2.waitKey(1) & 0xFF
+
+                # Toggle avatar (runtime) + fatigue coloring
+                if key in (ord("a"), ord("A")):
+                    avatar_enabled = not avatar_enabled
+                    print(f"[ui] Avatar {'ENABLED' if avatar_enabled else 'DISABLED'}")
+                    if avatar_enabled and (not avatar_ready):
+                        avatar_init_time = now - 2.0  # triggers lazy init next loop
+
                 if key in (27, ord("q")):
                     break
+
+                if excel_logger is not None:
+                    excel_logger.log(
+                        t_now_s=now,
+                        rep_count_shoulder_L=rep_counts["left"],
+                        rep_count_shoulder_R=rep_counts["right"],
+                        rep_event_shoulder_L=rep_event["left"],
+                        rep_event_shoulder_R=rep_event["right"],
+                        shoulder_abduction_deg_L=abduction_angles["left"],
+                        shoulder_abduction_deg_R=abduction_angles["right"],
+                        shoulder_baseline_rom_L=baseline_val["left"],
+                        shoulder_baseline_rom_R=baseline_val["right"],
+                        shoulder_current_rom_L=current_val["left"],
+                        shoulder_current_rom_R=current_val["right"],
+                        shoulder_fatigue_flag_L=fatigue_flag["left"],
+                        shoulder_fatigue_flag_R=fatigue_flag["right"],
+
+                        elbow_abduction_deg_L=elbow_angles["left"],
+                        elbow_abduction_deg_R=elbow_angles["right"],
+                        elbow_baseline_rom_L=elbow_baseline_val["left"],
+                        elbow_baseline_rom_R=elbow_baseline_val["right"],
+                        elbow_current_rom_L=elbow_current_val["left"],
+                        elbow_current_rom_R=elbow_current_val["right"],
+                        elbow_fatigue_flag_L=elbow_fatigue_flag["left"],
+                        elbow_fatigue_flag_R=elbow_fatigue_flag["right"],
+
+                        trunk_lat_angle_deg=trunk_lat_angle,
+                        trunk_lat_base_deg=trunk_lat_base,
+                        trunk_lat_comp_flag=trunk_lat_comp,
+                        trunk_lat_delta_mean_deg=trunk_lat_delta_mean,
+                        trunk_lat_sd_ratio=trunk_lat_sd_ratio,
+                        trunk_lat_score=trunk_lat_score,
+
+                        # -------- SIDE trunk (flex/ext) --------
+                        trunk_flex_angle_deg=trunk_flex_angle,
+                        trunk_flex_base_deg=trunk_flex_base,
+                        trunk_flex_comp_flag=trunk_flex_comp,
+                        trunk_flex_delta_mean_deg=trunk_flex_delta_mean,
+                        trunk_flex_sd_ratio=trunk_flex_sd_ratio,
+                        trunk_flex_score=trunk_flex_score,
+                        trunk_score=trunk_score,
+                        final_fatigue_score=F,
+                    )
 
         finally:
             pose_front.close()
@@ -926,4 +1074,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    main(avatar_enabled=(not args.no_avatar))

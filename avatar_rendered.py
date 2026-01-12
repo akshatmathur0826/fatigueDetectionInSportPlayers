@@ -17,7 +17,7 @@ class AvatarRenderer:
         root: str,
         avatar_dir: str = "avatar",
         work_dir: str = "tmp_avatar",
-        tts_voice: str = "Samantha",
+        tts_voice: str = "Daniel",
         tts_rate: int = 180,
         fps: int = 30,
         tween_s: float = 0.10,
