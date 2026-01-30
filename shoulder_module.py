@@ -92,7 +92,7 @@ class ShoulderTracker:
         down_th=100.0,
         baseline_reps=5,
         window_reps=3,
-        drop_pct=0.055,
+        drop_pct=0.035,
         posture_hold_time=3.0,
     ):
         self.start_time = start_time

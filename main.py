@@ -32,9 +32,12 @@ def parse_args():
 
 
 # -------------------- Thresholds (single source of truth) --------------------
-F_WARN = 0.20
-F_FAT = 0.40
-F_STOP = 0.60
+F_WARN = 0.10
+F_FAT = 0.18
+F_STOP = 0.25
+
+# -------------------- Countdown gating --------------------
+BASELINE_COUNTDOWN_S = 10.0
 
 excel_logger = None
 
@@ -401,7 +404,14 @@ def main(avatar_enabled: bool = True):
 
     avatar_enabled = bool(avatar_enabled)
 
+    # start_time is now the TRUE tracking start time (after countdown)
     start_time: float | None = None
+
+    # rgbd_first_time anchors the countdown start
+    rgbd_first_time: float | None = None
+    countdown_end: float | None = None
+    tracking_started = False
+
     shoulder_tracker: ShoulderTracker | None = None
     elbow_tracker: ElbowTracker | None = None
     trunk_lat_tracker: TrunkTracker | None = None
@@ -413,15 +423,18 @@ def main(avatar_enabled: bool = True):
     avatar: AvatarRenderer | None = None
     avatar_ready = False
     avatar_last_state: str | None = None
-    avatar_init_time: float | None = None
+    avatar_init_time: float | None = time.time()  # start avatar timer immediately
 
     # ---- FIX: separate smoothers ----
     fatigue_smoother_ui = FatigueSmoother(alpha_up=0.25, alpha_down_active=0.02, alpha_down_rest=0.08)
-    fatigue_smoother_avatar = FatigueSmoother(alpha_up=0.55, alpha_down_active=0.02, alpha_down_rest=0.10)
+    fatigue_smoother_avatar = FatigueSmoother(alpha_up=0.35, alpha_down_active=0.02, alpha_down_rest=0.10)
 
-    # ---- NEW: sticky fatigue + sticky stage (never decreases) ----
+    # ---- Sticky fatigue ----
     F_sticky = 0.0   # fatigue never goes down
     stage_idx = 0    # 0=OK, 1=WARN, 2=FATIGUED, 3=STOP
+
+    # Keep last computed severity (for side display when OAK frame missing)
+    joint_severity_last: list[int] | None = None
 
     # Side camera (webcam) on RIGHT side
     cap_side = cv2.VideoCapture(1)
@@ -466,9 +479,6 @@ def main(avatar_enabled: bool = True):
     cv2.namedWindow(WIN_FRONT, cv2.WINDOW_NORMAL)
     cv2.namedWindow(WIN_SIDE, cv2.WINDOW_NORMAL)
 
-    # used for lazy init; when avatar is disabled at launch it can still be enabled later via 'A'
-    avatar_init_time = time.time()
-
     FRONT_DISPLAY_W, FRONT_DISPLAY_H = 1920, 1080
     SIDE_DISPLAY_W, SIDE_DISPLAY_H = 960, 540
 
@@ -477,6 +487,10 @@ def main(avatar_enabled: bool = True):
     lm_side = None
     trunk_flex_angle = trunk_flex_base = trunk_flex_delta_mean = trunk_flex_sd_ratio = None
     trunk_flex_comp = False
+
+    # UI defaults before tracking starts
+    rep_counts = {"left": 0, "right": 0}
+    rep_event = {"left": 0, "right": 0}
 
     with dai.Pipeline() as p:
         rgbd_node = p.create(dai.node.RGBD).build(
@@ -495,12 +509,12 @@ def main(avatar_enabled: bool = True):
             while p.isRunning():
                 now = time.time()
 
-                # Lazy avatar init (only if enabled)
+                # Lazy avatar init (only after tracking started, only if enabled)
                 if (
                     avatar_enabled
                     and (not avatar_ready)
                     and (avatar_init_time is not None)
-                    and ((now - avatar_init_time) > 1.5)
+                    # and ((now - avatar_init_time) > 0.5)
                     and (start_time is not None)
                 ):
                     try:
@@ -515,7 +529,7 @@ def main(avatar_enabled: bool = True):
                         if (now - last_print) > 2.0:
                             print("[warn] avatar init failed:", e)
 
-                # 1) SIDE CAM ALWAYS
+                # 1) SIDE CAM ALWAYS (pose landmarks can run anytime)
                 cap_side.grab()
                 ret_s, frame_side = cap_side.retrieve()
 
@@ -524,7 +538,8 @@ def main(avatar_enabled: bool = True):
                     results_side = pose_side.process(side_rgb)
                     lm_side = results_side.pose_landmarks.landmark if results_side.pose_landmarks else None
 
-                    if start_time is not None and trunk_flex_tracker is not None:
+                    # Only run trunk_flex_tracker AFTER tracking has started
+                    if tracking_started and start_time is not None and trunk_flex_tracker is not None:
                         (
                             trunk_flex_angle,
                             trunk_flex_base,
@@ -545,19 +560,22 @@ def main(avatar_enabled: bool = True):
                 # 2) OAK FRAME
                 msg = q_rgbd.tryGet()
                 if msg is None:
-                    # If avatar is disabled, also disable fatigue coloring on pose
-                    joint_sev_for_side_draw = None if (not avatar_enabled) else None  # no severity available in this path anyway
-
+                    # Side display still runs; if tracking not started -> neutral
                     if frame_side is not None:
+                        if tracking_started and avatar_enabled and joint_severity_last is not None:
+                            sev_for_side = joint_severity_last
+                        else:
+                            sev_for_side = None
+
                         draw_side_right_only(
                             frame_side,
                             results_side,
-                            joint_severity=joint_sev_for_side_draw,
-                            trunk_flex_angle=trunk_flex_angle,
-                            trunk_flex_base=trunk_flex_base,
-                            trunk_flex_comp=trunk_flex_comp,
-                            trunk_flex_delta_mean=trunk_flex_delta_mean,
-                            trunk_flex_sd_ratio=trunk_flex_sd_ratio,
+                            joint_severity=sev_for_side,
+                            trunk_flex_angle=trunk_flex_angle if tracking_started else None,
+                            trunk_flex_base=trunk_flex_base if tracking_started else None,
+                            trunk_flex_comp=trunk_flex_comp if tracking_started else False,
+                            trunk_flex_delta_mean=trunk_flex_delta_mean if tracking_started else None,
+                            trunk_flex_sd_ratio=trunk_flex_sd_ratio if tracking_started else None,
                         )
                         side_show = cv2.resize(frame_side, (SIDE_DISPLAY_W, SIDE_DISPLAY_H), interpolation=cv2.INTER_LINEAR)
                         cv2.imshow(WIN_SIDE, side_show)
@@ -568,46 +586,165 @@ def main(avatar_enabled: bool = True):
                     if key in (ord("a"), ord("A")):
                         avatar_enabled = not avatar_enabled
                         print(f"[ui] Avatar {'ENABLED' if avatar_enabled else 'DISABLED'}")
-                        if avatar_enabled and (not avatar_ready):
-                            avatar_init_time = now - 2.0  # trigger lazy init next loop (once start_time exists)
+                        if not avatar_enabled:
+                            avatar_init_time = None
+                        elif avatar_enabled and tracking_started and (not avatar_ready):
+                            avatar_init_time = now  # restart lazy init timer
 
                     if key in (27, ord("q")):
                         break
                     continue
-
-                # FIRST RGBD frame
-                if start_time is None:
-                    start_time = now
-                    shoulder_tracker = ShoulderTracker(start_time)
-                    elbow_tracker = ElbowTracker(start_time)
-                    trunk_lat_tracker = TrunkTracker(start_time)
-                    trunk_flex_tracker = TrunkFlexTracker(start_time)
-                    print("[init] start_time set on first RGBD frame")
-
-                    excel_logger = ExcelLogger(
-                        start_time_s=start_time,
-                        cfg=ExcelLoggerConfig(out_dir="logs", flush_every_n_rows=60),
-                    )
-
-                    (
-                        trunk_flex_angle,
-                        trunk_flex_base,
-                        trunk_flex_comp,
-                        trunk_flex_delta_mean,
-                        trunk_flex_sd_ratio,
-                    ) = trunk_flex_tracker.update(lm_side)
-
-                assert start_time is not None
-                assert shoulder_tracker is not None
-                assert elbow_tracker is not None
-                assert trunk_lat_tracker is not None
-                assert trunk_flex_tracker is not None
 
                 rgb_msg = msg.getRGBFrame()
                 rgb_frame = rgb_msg.getCvFrame() if hasattr(rgb_msg, "getCvFrame") else rgb_msg
 
                 depth_msg = msg.getDepthFrame()
                 depth = depth_msg.getFrame() if hasattr(depth_msg, "getFrame") else depth_msg
+
+                FONT = cv2.FONT_HERSHEY_SIMPLEX
+                h_f, w_f = rgb_frame.shape[:2]
+
+                # Anchor countdown on FIRST RGBD frame (but do NOT start tracking yet)
+                if rgbd_first_time is None:
+                    rgbd_first_time = now
+                    countdown_end = rgbd_first_time + BASELINE_COUNTDOWN_S
+                    print("[init] RGBD first frame received; countdown started")
+
+                assert countdown_end is not None
+
+                # Always run front MediaPipe for display
+                rgb_for_mp = cv2.cvtColor(rgb_frame, cv2.COLOR_BGR2RGB)
+                results_front = pose_front.process(rgb_for_mp)
+                lm_front = results_front.pose_landmarks.landmark if results_front.pose_landmarks else None
+
+                # -------------------- Countdown phase: NO TRACKING --------------------
+                remaining = float(countdown_end - now)
+                if (not tracking_started) and (remaining > 0.0):
+                    # Countdown text
+                    msg_txt = f"Starting tracking in {int(np.ceil(remaining))}s..."
+                    (tw, _), _ = cv2.getTextSize(msg_txt, FONT, 0.95, 2)
+                    cv2.putText(
+                        rgb_frame,
+                        msg_txt,
+                        (w_f // 2 - tw // 2, 30),
+                        FONT,
+                        0.95,
+                        (0, 200, 200),
+                        2,
+                    )
+
+                    # Neutral front skeleton (no fatigue colors)
+                    if results_front.pose_landmarks:
+                        landmark_spec = DrawingSpec(color=(50, 50, 50), thickness=1, circle_radius=1)
+                        neutral = DrawingSpec(color=(80, 80, 80), thickness=2, circle_radius=0)
+                        connection_drawing_spec = {conn: neutral for conn in mp_pose.POSE_CONNECTIONS}
+
+                        mp_drawing.draw_landmarks(
+                            rgb_frame,
+                            results_front.pose_landmarks,
+                            mp_pose.POSE_CONNECTIONS,
+                            landmark_drawing_spec=landmark_spec,
+                            connection_drawing_spec=connection_drawing_spec,
+                        )
+
+                    # Avatar ON/OFF indicator
+                    cv2.putText(
+                        rgb_frame,
+                        f"Avatar: {'ON' if avatar_enabled else 'OFF'} (press A)",
+                        (10, 95),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (0, 0, 0),
+                        2,
+                    )
+                    cv2.putText(
+                        rgb_frame,
+                        f"Avatar: {'ON' if avatar_enabled else 'OFF'} (press A)",
+                        (10, 95),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (255, 255, 255),
+                        1,
+                    )
+
+                    # Reps show 0 during countdown
+                    rep_txt = "Reps  L:0  R:0"
+                    (font_w, _), _ = cv2.getTextSize(rep_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.75, 2)
+                    pad = 10
+                    x_rep = w_f - font_w - pad
+                    y_rep = 35
+                    cv2.putText(rgb_frame, rep_txt, (x_rep, y_rep),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 0), 3)
+                    cv2.putText(rgb_frame, rep_txt, (x_rep, y_rep),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2)
+
+                    # Side view neutral during countdown (no trunk_flex tracking)
+                    if frame_side is not None:
+                        draw_side_right_only(
+                            frame_side,
+                            results_side,
+                            joint_severity=None,
+                            trunk_flex_angle=None,
+                            trunk_flex_base=None,
+                            trunk_flex_comp=False,
+                            trunk_flex_delta_mean=None,
+                            trunk_flex_sd_ratio=None,
+                        )
+
+                    # Show windows
+                    front_show = cv2.resize(rgb_frame, (FRONT_DISPLAY_W, FRONT_DISPLAY_H), interpolation=cv2.INTER_LINEAR)
+                    cv2.imshow(WIN_FRONT, front_show)
+
+                    if frame_side is not None:
+                        side_show = cv2.resize(frame_side, (SIDE_DISPLAY_W, SIDE_DISPLAY_H), interpolation=cv2.INTER_LINEAR)
+                        cv2.imshow(WIN_SIDE, side_show)
+
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("a"), ord("A")):
+                        avatar_enabled = not avatar_enabled
+                        print(f"[ui] Avatar {'ENABLED' if avatar_enabled else 'DISABLED'}")
+                        if not avatar_enabled:
+                            avatar_init_time = None
+                    if key in (27, ord("q")):
+                        break
+
+                    continue  # IMPORTANT: skip ALL tracking/logging until countdown ends
+
+                # -------------------- Start tracking (once) --------------------
+                if not tracking_started:
+                    tracking_started = True
+
+                    # True tracking start is the END of countdown
+                    start_time = float(countdown_end)
+
+                    # reset Kalman filters so countdown frames don't affect tracking
+                    _joint_kf.clear()
+
+                    shoulder_tracker = ShoulderTracker(start_time)
+                    elbow_tracker = ElbowTracker(start_time)
+                    trunk_lat_tracker = TrunkTracker(start_time)
+                    trunk_flex_tracker = TrunkFlexTracker(start_time)
+
+                    excel_logger = ExcelLogger(
+                        start_time_s=start_time,
+                        cfg=ExcelLoggerConfig(out_dir="logs", flush_every_n_rows=60),
+                    )
+
+                    # reset fatigue sticky + stage
+                    F_sticky = 0.0
+                    stage_idx = 0
+
+                    # allow avatar lazy init after tracking starts
+                    if avatar_enabled and (not avatar_ready):
+                        avatar_init_time = time.time()
+
+                    print("[init] tracking started (after 10s countdown)")
+
+                assert start_time is not None
+                assert shoulder_tracker is not None
+                assert elbow_tracker is not None
+                assert trunk_lat_tracker is not None
+                assert trunk_flex_tracker is not None
 
                 h, w = rgb_frame.shape[:2]
 
@@ -617,10 +754,7 @@ def main(avatar_enabled: bool = True):
                 if now - last_print > 2.0:
                     last_print = now
 
-                rgb_for_mp = cv2.cvtColor(rgb_frame, cv2.COLOR_BGR2RGB)
-                results_front = pose_front.process(rgb_for_mp)
-                lm_front = results_front.pose_landmarks.landmark if results_front.pose_landmarks else None
-
+                # -------------------- Metric points (depth + backprojection) --------------------
                 metric_points: dict[int, np.ndarray] = {}
                 if lm_front is not None:
                     t = time.time()
@@ -694,8 +828,7 @@ def main(avatar_enabled: bool = True):
                         print(f"[{side}] Shoulder fatigue detected -> BUZZER")
                     prev_shoulder_fatigue[side] = fatigue_flag[side]
 
-                # We still compute severity for logic/logging, but we will NOT use it for drawing
-                # when avatar is disabled.
+                # -------------------- Severity map --------------------
                 joint_severity = [0] * NUM_LM
 
                 joint_severity[LEFT_SHOULDER_IDX] = max(
@@ -720,6 +853,9 @@ def main(avatar_enabled: bool = True):
                 for idx in TRUNK_INDICES:
                     joint_severity[idx] = max(joint_severity[idx], trunk_sev)
 
+                # Save last severity for side-only frames
+                joint_severity_last = joint_severity
+
                 def norm_clip(val, max_val):
                     if val is None:
                         return 0.0
@@ -728,8 +864,8 @@ def main(avatar_enabled: bool = True):
 
                 shoulder_side_scores = {}
                 for side in ("left", "right"):
-                    rom_score = norm_clip(drop_pct[side], 20.0)
-                    vel_score = norm_clip(vel_loss[side], 40.0)
+                    rom_score = norm_clip(drop_pct[side], 10.0)
+                    vel_score = norm_clip(vel_loss[side], 25.0)
 
                     if extreme_fatigue[side]:
                         stage_score = 1.0
@@ -740,7 +876,7 @@ def main(avatar_enabled: bool = True):
                     else:
                         stage_score = 0.0
 
-                    shoulder_side_scores[side] = (0.50 * vel_score + 0.35 * rom_score + 0.15 * stage_score)
+                    shoulder_side_scores[side] = (0.40 * vel_score + 0.30 * rom_score + 0.30 * stage_score)
                 shoulder_score = max(shoulder_side_scores["left"], shoulder_side_scores["right"])
 
                 lat_mag_score = 0.0
@@ -763,8 +899,8 @@ def main(avatar_enabled: bool = True):
 
                 elbow_side_scores = {}
                 for side in ("left", "right"):
-                    elb_rom_score = norm_clip(elbow_drop_pct[side], 20.0)
-                    elb_vel_score = norm_clip(elbow_vel_loss[side], 40.0)
+                    elb_rom_score = norm_clip(elbow_drop_pct[side], 10.0)
+                    elb_vel_score = norm_clip(elbow_vel_loss[side], 25.0)
 
                     if elbow_fatigue_progress_flag[side]:
                         elb_stage = 0.6
@@ -773,19 +909,19 @@ def main(avatar_enabled: bool = True):
                     else:
                         elb_stage = 0.0
 
-                    elbow_side_scores[side] = (0.50 * elb_vel_score + 0.35 * elb_rom_score + 0.15 * elb_stage)
+                    elbow_side_scores[side] = (0.40 * elb_vel_score + 0.30 * elb_rom_score + 0.30 * elb_stage)
                 elbow_score = max(elbow_side_scores["left"], elbow_side_scores["right"])
 
                 upper_limb_score = 0.7 * shoulder_score + 0.3 * elbow_score
                 raw_F = _clip01(0.65 * upper_limb_score + 0.35 * trunk_score)
 
                 resting = is_resting_from_vel(ang_velocity, elbow_ang_velocity, vel_thresh_deg_s=15.0)
-                _ = fatigue_smoother_ui.update(raw_F, is_resting=resting)      # keep if you want later
+                _ = fatigue_smoother_ui.update(raw_F, is_resting=resting)
                 F_avatar = fatigue_smoother_avatar.update(raw_F, is_resting=resting)
 
-                # -------------------- STICKY: health never goes up, avatar never de-escalates --------------------
+                # -------------------- STICKY: health never goes up --------------------
                 F_sticky = max(F_sticky, float(F_avatar))
-                F = F_sticky  # use this for BOTH health bar + avatar
+                F = F_sticky
 
                 new_stage = 0
                 if F >= F_STOP:
@@ -797,32 +933,16 @@ def main(avatar_enabled: bool = True):
 
                 if avatar_enabled and avatar_ready and avatar is not None and (new_stage > stage_idx):
                     if new_stage == 1:
-                        avatar.speak_async("Fatigue increasing. Try to maintain good posture.")
+                        avatar.speak_async("Fatigue increasing. Try to maintain balance.")
                     elif new_stage == 2:
-                        avatar.speak_async("High fatigue detected. Reduce intensity.")
+                        avatar.speak_async("High fatigue detected.")
                     elif new_stage == 3:
-                        avatar.speak_async("Extreme fatigue detected. Stop immediately.")
+                        avatar.speak_async("Extreme fatigue detected.")
                     stage_idx = new_stage
-                # -----------------------------------------------------------------------------------------------
 
-                FONT = cv2.FONT_HERSHEY_SIMPLEX
-                elapsed = time.time() - start_time
-                h_f, w_f = rgb_frame.shape[:2]
-
-                if elapsed < 5:
-                    msg_txt = f"Starting baseline in {5 - int(elapsed)}s..."
-                    (tw, _), _ = cv2.getTextSize(msg_txt, FONT, 0.95, 2)
-                    cv2.putText(
-                        rgb_frame,
-                        msg_txt,
-                        (w_f // 2 - tw // 2, 30),
-                        FONT,
-                        0.95,
-                        (0, 200, 200),
-                        2,
-                    )
-
-                draw_health_bar(rgb_frame, F_bar=F, x=10, y=55, w=360, h=18, label="Health")
+                # Health bar only when avatar enabled
+                if avatar_enabled:
+                    draw_health_bar(rgb_frame, F_bar=F, x=10, y=55, w=360, h=18, label="Health")
 
                 # Avatar ON/OFF indicator
                 cv2.putText(
@@ -844,96 +964,14 @@ def main(avatar_enabled: bool = True):
                     1,
                 )
 
-                x_left = 10
-                x_right = max(10, w_f // 2 + 20)
-                y_left = 120
-                y_right = 120
-                line_h = 22
-                FS = 0.55
-                TH = 2
-
-                def draw_shoulder_block(side, label, x, y):
-                    cv2.putText(
-                        rgb_frame,
-                        f"{label} Base reps: {baseline_counts[side]}/{shoulder_tracker.BASELINE_REPS}",
-                        (x, y),
-                        FONT,
-                        FS,
-                        (0, 140, 255),
-                        TH,
-                    )
-                    y += line_h
-
-                    # if fatigue_flag[side] and not fatigue_progress_flag[side]:
-                    #     cv2.putText(rgb_frame, f"{label} Fatigue building...", (x, y),
-                    #                 FONT, FS, (0, 200, 200), TH)
-                    #     y += line_h
-                    # if fatigue_progress_flag[side]:
-                    #     cv2.putText(rgb_frame, f"{label} Fatigue worsening...", (x, y),
-                    #                 FONT, FS, (0, 140, 255), TH)
-                    #     y += line_h
-                    # if extreme_fatigue[side]:
-                    #     cv2.putText(rgb_frame, f"{label} Extreme posture", (x, y),
-                    #                 FONT, FS, (0, 0, 180), TH)
-                    #     y += line_h
-                    return y
-
-                def draw_elbow_block(side, label, x, y):
-                    return y
-
-                yL = draw_shoulder_block("left", "L", x_left, y_left)
-                yR = draw_shoulder_block("right", "R", x_right, y_right)
-                draw_elbow_block("left", "L", x_left, yL + 10)
-                draw_elbow_block("right", "R", x_right, yR + 10)
-
-                y_trunk = h_f - 70
-                x_trunk = 10
-                # if trunk_lat_angle is not None and trunk_lat_base is not None:
-                #     cv2.putText(
-                #         rgb_frame,
-                #         f"Lat trunk: {trunk_lat_angle:4.1f} deg (base {trunk_lat_base:4.1f})",
-                #         (x_trunk, y_trunk),
-                #         FONT,
-                #         0.60,
-                #         (0, 0, 0),
-                #         2,
-                #     )
-                #     y_trunk += 22
-                # if trunk_lat_delta_mean is not None and trunk_lat_sd_ratio is not None:
-                #     cv2.putText(
-                #         rgb_frame,
-                #         f"Lat mean: {abs(trunk_lat_delta_mean):4.1f}  SD ratio: {trunk_lat_sd_ratio:4.2f}",
-                #         (x_trunk, y_trunk),
-                #         FONT,
-                #         0.60,
-                #         (0, 0, 0),
-                #         2,
-                #     )
-                #     y_trunk += 22
-                # if trunk_lat_comp:
-                #     cv2.putText(
-                #         rgb_frame,
-                #         "Trunk comp: lateral lean",
-                #         (x_trunk, y_trunk),
-                #         FONT,
-                #         0.65,
-                #         (0, 0, 200),
-                #         2,
-                #     )
-
                 # -------------------- FRONT POSE DRAWING --------------------
-                # If avatar is disabled => DO NOT use fatigue colors on the pose.
                 if results_front.pose_landmarks:
                     landmark_spec = DrawingSpec(color=(50, 50, 50), thickness=1, circle_radius=1)
 
                     if not avatar_enabled:
-                        # Neutral (no fatigue/no-fatigue distinction)
-                        connection_drawing_spec = {}
                         neutral = DrawingSpec(color=(80, 80, 80), thickness=2, circle_radius=0)
-                        for conn in mp_pose.POSE_CONNECTIONS:
-                            connection_drawing_spec[conn] = neutral
+                        connection_drawing_spec = {conn: neutral for conn in mp_pose.POSE_CONNECTIONS}
                     else:
-                        # Fatigue colorized
                         connection_drawing_spec = {}
                         for conn in mp_pose.POSE_CONNECTIONS:
                             a, b = conn
@@ -949,10 +987,9 @@ def main(avatar_enabled: bool = True):
                         landmark_drawing_spec=landmark_spec,
                         connection_drawing_spec=connection_drawing_spec,
                     )
-                # ------------------------------------------------------------
 
+                # -------------------- SIDE DRAWING --------------------
                 if frame_side is not None:
-                    # If avatar is disabled => no fatigue coloring in side pose either
                     draw_side_right_only(
                         frame_side,
                         results_side,
@@ -964,6 +1001,7 @@ def main(avatar_enabled: bool = True):
                         trunk_flex_sd_ratio=trunk_flex_sd_ratio,
                     )
 
+                # -------------------- Avatar overlay --------------------
                 if avatar_enabled and avatar_ready and avatar is not None:
                     avatar_frame = avatar.get_frame()
                     if avatar_frame is not None:
@@ -992,6 +1030,7 @@ def main(avatar_enabled: bool = True):
                         else:
                             rgb_frame[y0:y0 + AVATAR_H, x0:x0 + AVATAR_W] = avatar_small
 
+                # -------------------- Rep count text --------------------
                 rep_txt = f"Reps  L:{rep_counts['left']}  R:{rep_counts['right']}"
                 (font_w, _), _ = cv2.getTextSize(rep_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.75, 2)
 
@@ -1004,6 +1043,7 @@ def main(avatar_enabled: bool = True):
                 cv2.putText(rgb_frame, rep_txt, (x_rep, y_rep),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2)
 
+                # -------------------- Show windows --------------------
                 front_show = cv2.resize(rgb_frame, (FRONT_DISPLAY_W, FRONT_DISPLAY_H), interpolation=cv2.INTER_LINEAR)
                 cv2.imshow(WIN_FRONT, front_show)
 
@@ -1017,12 +1057,15 @@ def main(avatar_enabled: bool = True):
                 if key in (ord("a"), ord("A")):
                     avatar_enabled = not avatar_enabled
                     print(f"[ui] Avatar {'ENABLED' if avatar_enabled else 'DISABLED'}")
-                    if avatar_enabled and (not avatar_ready):
-                        avatar_init_time = now - 2.0  # triggers lazy init next loop
+                    if not avatar_enabled:
+                        avatar_init_time = None
+                    elif avatar_enabled and (not avatar_ready):
+                        avatar_init_time = time.time()
 
                 if key in (27, ord("q")):
                     break
 
+                # -------------------- Logging --------------------
                 if excel_logger is not None:
                     excel_logger.log(
                         t_now_s=now,

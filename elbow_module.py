@@ -71,7 +71,7 @@ class ElbowTracker:
         down_th=160.0,  # soft fallback only (lower than before)
         baseline_reps=5,
         window_reps=3,
-        drop_pct=0.45,
+        drop_pct=0.045,
     ):
         self.start_time = start_time
         self.sides = list(sides)
