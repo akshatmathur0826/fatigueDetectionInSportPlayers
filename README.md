@@ -12,7 +12,7 @@ Python 3.9 – 3.11
 
 Clone Repository
 git clone https://github.com/akshatmathur0826/fatigueDetectionInSportPlayers.git
-cd oak-template
+
 
 Install Python Dependencies
 
