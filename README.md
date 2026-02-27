@@ -24,7 +24,6 @@ pip install pandas
 pip install scikit-learn
 pip install matplotlib
 pip install depthai
-pip install joblib
 ```
 Install Rhubarb Lip Sync
 
