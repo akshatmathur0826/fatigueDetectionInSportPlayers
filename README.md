@@ -50,17 +50,4 @@ Extract the zip file
 
 Add the extracted folder to your System PATH
 
-Verify installation:
-
-rhubarb --version
-Verify OAK-D Connection
-
-Install DepthAI:
-
-pip install depthai
-
-Test device detection:
-
-python -c "import depthai as dai; print(dai.Device().getMxId())"
-Run the System
 python main.py
