@@ -16,16 +16,15 @@ git clone https://github.com/akshatmathur0826/fatigueDetectionInSportPlayers.git
 
 Install Python Dependencies
 
-Install the required Python libraries:
 
-pip install opencv-python
+```pip install opencv-python
 pip install mediapipe
 pip install numpy
 pip install pandas
 pip install scikit-learn
 pip install matplotlib
 pip install depthai
-pip install joblib
+pip install joblib```
 Install Rhubarb Lip Sync
 
 Rhubarb is not a Python package. It must be installed separately.
