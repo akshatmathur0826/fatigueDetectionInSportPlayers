@@ -2,3 +2,13 @@ __pycache__
 .cache
 *.pyc
 .*
+
+# Avatar bake output. Regenerate with: python3 avatar_bake/build.py
+# frames.npy is a few hundred MB at full-height render resolution, so it is
+# rebuilt rather than tracked; avatar3d/audio/*.wav are the runtime audio and
+# avatar3d/pack/manifest.json describes the pack, so both stay in the repo.
+avatar3d/frames/
+avatar3d/pack/frames.npy
+avatar3d/audio/*.mp3
+avatar3d/audio/*.txt
+avatar3d/runtime/

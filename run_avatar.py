@@ -1,234 +1,91 @@
+# run_avatar.py
+#
+# Standalone preview for the baked avatar -- no OAK-D required.
+#
+#   python3 run_avatar.py            # idle loop, press 1-4 to speak a line
+#   python3 run_avatar.py "text"     # speak one line and exit
+#
+# The avatar renders with an alpha channel so it can be composited onto the
+# camera feed; this preview draws it over a checkerboard so the cut-out is
+# visible.
+
 import os
-import json
+import sys
 import time
-import subprocess
-from typing import Dict, List
 
 import cv2
-import simpleaudio as sa
+import numpy as np
 
-# ============================================================
-# PATHS
-# ============================================================
+from avatar_rendered import AvatarNotBakedError, AvatarRenderer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-
-RHUBARB_BIN = os.path.join(ROOT, "Rhubarb-Lip-Sync-1.14.0-macOS", "rhubarb")
-AVATAR_DIR = os.path.join(ROOT, "avatar")
-WORK_DIR = os.path.join(ROOT, "tmp_avatar")
-
-AIFF_PATH = os.path.join(WORK_DIR, "tts.aiff")
-WAV_PATH = os.path.join(WORK_DIR, "tts.wav")
-CUES_PATH = os.path.join(WORK_DIR, "cues.json")
-
-# ============================================================
-# TTS
-# ============================================================
-
-TTS_VOICE = "Samantha"
-TTS_RATE_WPM = 180
-
-# ============================================================
-# VIDEO OUTPUT
-# ============================================================
-
-SAVE_VIDEO = True
-VIDEO_PATH = os.path.join(ROOT, "avatar_debug.mp4")
-VIDEO_FPS = 30
-
-# ============================================================
-# ANIMATION
-# ============================================================
-
-DISPLAY_FPS = 30
-TWEEN_S = 0.10   # crossfade duration (0.08–0.12 is good)
-
-# ============================================================
-# RHUBARB → SPRITE MAP
-# ============================================================
-
-RHUBARB_TO_FRAME: Dict[str, str] = {
-    "X": "x",   # neutral
-    "A": "a",
-    "B": "m",   # m/b/p
-    "C": "e",
-    "D": "a",
-    "E": "e",
-    "F": "f",
-    "G": "o",
-    "H": "o",
-}
-
-# ============================================================
-# HELPERS
-# ============================================================
-
-def ensure_exists(path: str, what: str) -> None:
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"{what} not found: {path}")
+WIN = "Avatar preview"
 
 
-def tts_to_wav(text: str) -> None:
-    os.makedirs(WORK_DIR, exist_ok=True)
-
-    subprocess.check_call([
-        "say",
-        "-v", TTS_VOICE,
-        "-r", str(TTS_RATE_WPM),
-        "-o", AIFF_PATH,
-        text
-    ])
-    ensure_exists(AIFF_PATH, "TTS AIFF output")
-
-    subprocess.check_call([
-        "afconvert",
-        AIFF_PATH,
-        WAV_PATH,
-        "-f", "WAVE",
-        "-d", "LEI16"
-    ])
-    ensure_exists(WAV_PATH, "TTS WAV output")
+def checkerboard(h: int, w: int, square: int = 16) -> np.ndarray:
+    ys = (np.arange(h) // square)[:, None]
+    xs = (np.arange(w) // square)[None, :]
+    return np.where(((ys + xs) % 2) == 0, 70, 100).astype(np.uint8)[..., None] \
+        .repeat(3, axis=2)
 
 
-def run_rhubarb() -> None:
-    ensure_exists(RHUBARB_BIN, "Rhubarb binary")
-    ensure_exists(WAV_PATH, "WAV input")
-
-    subprocess.call(["chmod", "+x", RHUBARB_BIN])
-    subprocess.check_call([
-        RHUBARB_BIN,
-        "-f", "json",
-        "-o", CUES_PATH,
-        WAV_PATH
-    ])
-    ensure_exists(CUES_PATH, "Rhubarb output cues.json")
+def composite(frame: np.ndarray, bg: np.ndarray) -> np.ndarray:
+    if frame.shape[2] == 3:
+        return frame.copy()
+    a = frame[:, :, 3:4].astype(np.float32) / 255.0
+    return (frame[:, :, :3].astype(np.float32) * a
+            + bg.astype(np.float32) * (1.0 - a)).astype(np.uint8)
 
 
-def load_cues() -> List[dict]:
-    with open(CUES_PATH, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    cues = data.get("mouthCues", [])
-    if not cues:
-        raise RuntimeError("No mouthCues found in cues.json")
-    return cues
+def main() -> int:
+    try:
+        avatar = AvatarRenderer(root=ROOT)
+    except AvatarNotBakedError as e:
+        print("error:", e)
+        return 1
 
+    lines = [c["text"] for c in avatar.clips.values() if c.get("text")]
 
-def rhubarb_shape_at_time(cues: List[dict], t: float) -> str:
-    for c in cues:
-        if float(c["start"]) <= t < float(c["end"]):
-            return str(c["value"])
-    return "X"
+    print(f"[preview] {avatar.width}x{avatar.height} @ {avatar.fps:g} fps, "
+          f"{avatar.manifest['frames']} baked frames")
+    for i, text in enumerate(lines, 1):
+        print(f"  press {i} -> {text!r}")
+    print("  press q or ESC to quit")
 
+    once = len(sys.argv) > 1
+    if once:
+        avatar.speak_async(" ".join(sys.argv[1:]))
+        spoke_at = time.time()
 
-def read_frame(key: str):
-    path = os.path.join(AVATAR_DIR, f"{key}.png")
-    img = cv2.imread(path, cv2.IMREAD_COLOR)
-    if img is None:
-        raise FileNotFoundError(f"Missing image: {path}")
-    return img
+    bg = checkerboard(avatar.height, avatar.width)
+    scale = max(1, int(round(700 / avatar.height)))
 
+    while True:
+        out = composite(avatar.get_frame(), bg)
+        if scale > 1:
+            out = cv2.resize(out, None, fx=scale, fy=scale,
+                             interpolation=cv2.INTER_LANCZOS4)
+        cv2.imshow(WIN, out)
 
-def play_wav() -> sa.PlayObject:
-    wave = sa.WaveObject.from_wave_file(WAV_PATH)
-    return wave.play()
+        key = cv2.waitKey(int(1000 / avatar.fps)) & 0xFF
+        if key in (27, ord("q")):
+            break
+        if ord("1") <= key <= ord("9"):
+            i = key - ord("1")
+            if i < len(lines):
+                avatar.speak_async(lines[i])
 
-# ============================================================
-# MAIN
-# ============================================================
-
-def speak_with_avatar(text: str) -> None:
-    # Check sprite assets
-    for k in ["x", "a", "e", "o", "f", "m"]:
-        ensure_exists(os.path.join(AVATAR_DIR, f"{k}.png"), f"Avatar frame {k}.png")
-
-    # Audio + visemes
-    tts_to_wav(text)
-    run_rhubarb()
-    cues = load_cues()
-
-    # Load sprite frames
-    frames = {k: read_frame(k) for k in ["x", "a", "e", "o", "f", "m"]}
-
-    h, w = frames["x"].shape[:2]
-
-    # Video writer
-    video_writer = None
-    if SAVE_VIDEO:
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        video_writer = cv2.VideoWriter(VIDEO_PATH, fourcc, VIDEO_FPS, (w, h))
-
-    # Audio start
-    play_obj = play_wav()
-    t0 = time.time()
-
-    # Animation state
-    current_key = "x"
-    prev_key = "x"
-    transitioning = False
-    transition_start_t = 0.0
-
-    frame_dt = 1.0 / DISPLAY_FPS
-    next_tick = time.time()
-
-    while play_obj.is_playing():
-        now = time.time()
-        if now < next_tick:
-            time.sleep(next_tick - now)
-        next_tick += frame_dt
-
-        t = time.time() - t0
-
-        rh = rhubarb_shape_at_time(cues, t)
-        desired_key = RHUBARB_TO_FRAME.get(rh, "x")
-
-        if desired_key != current_key:
-            prev_key = current_key
-            current_key = desired_key
-            transitioning = True
-            transition_start_t = t
-
-        # FULL-FRAME RENDER
-        if transitioning:
-            alpha = (t - transition_start_t) / TWEEN_S
-            if alpha >= 1.0:
-                alpha = 1.0
-                transitioning = False
-
-            out = cv2.addWeighted(
-                frames[prev_key],
-                1.0 - alpha,
-                frames[current_key],
-                alpha,
-                0
-            )
-        else:
-            out = frames[current_key]
-
-        # Optional debug text
-        cv2.putText(
-            out,
-            f"rhubarb={rh} shown={current_key}",
-            (20, 40),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1.0,
-            (255, 255, 255),
-            2
-        )
-
-        if SAVE_VIDEO and video_writer is not None:
-            video_writer.write(out)
-
-        cv2.imshow("Avatar (OpenCV)", out)
-        if (cv2.waitKey(1) & 0xFF) in (27, ord("q")):
-            play_obj.stop()
+        # Only auto-exit in one-shot mode, and only after the line has both
+        # finished playing and settled back into idle.
+        if once and (time.time() - spoke_at) > 1.0 and not avatar.is_speaking():
             break
 
-    if SAVE_VIDEO and video_writer is not None:
-        video_writer.release()
-        print(f"[INFO] Video saved to {VIDEO_PATH}")
+        if cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1:
+            break
 
     cv2.destroyAllWindows()
+    return 0
 
 
 if __name__ == "__main__":
-    speak_with_avatar("Extreme fatigue. Take rest immediately.")
+    raise SystemExit(main())

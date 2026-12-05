@@ -131,7 +131,13 @@ class TrunkTracker:
         self.baseline_sd = sd if sd > 1e-6 else 1e-6
 
         raw_angle_delta = self.K_ANGLE * self.baseline_sd
-        self.angle_delta_deg = float(np.clip(raw_angle_delta, 1.0, 6.0))
+        # Floor raised from 1.0 to 3.0 deg. The floor is a guard for when the
+        # 7 s baseline window happens to catch an unusually still stretch and
+        # under-reports the person's real variation. At 1.0 deg it sat BELOW
+        # ordinary postural sway: standing still and shifting weight by 1.5 deg
+        # drove the trunk score to 0.71 and the blended fatigue score to 0.25,
+        # firing a fatigue prompt at someone who was not exercising at all.
+        self.angle_delta_deg = float(np.clip(raw_angle_delta, 3.0, 6.0))
 
         print(
             f"[Trunk] Baseline mean={self.baseline_mean:.2f}, "

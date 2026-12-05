@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fatigue avatar</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body {
+    margin: 0; height: 100%; background: #000;
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: #ddd;
+  }
+  body { display: grid; place-items: center; }
+  /* The camera fills the stage and the avatar is layered over it, so the
+     browser does the compositing and Python never touches a pixel of the
+     avatar. #cam is hidden until a frame arrives, so a session with no camera
+     shows the avatar on black rather than a broken-image icon. */
+  #stage { position: relative; line-height: 0; }
+  #cam { display: none; max-width: 100vw; max-height: 100vh; }
+  #cam.live { display: block; }
+  canvas { display: block; }
+  #stage.with-cam canvas {
+    position: absolute; right: 1.5%; bottom: 0;
+    height: 100%; width: auto;
+  }
+  /* Dev controls only; ?clean=1 hides them for the participant-facing screen. */
+  #panel {
+    position: fixed; left: 12px; bottom: 12px; padding: 10px 12px;
+    background: #14161acc; border: 1px solid #2a2e35; border-radius: 8px;
+    display: grid; gap: 6px; min-width: 260px;
+  }
+  #panel.hidden { display: none; }
+  #panel label { display: flex; justify-content: space-between; gap: 12px; }
+  input[type=range] { width: 100%; }
+  #status, #audio { color: #8b93a1; }
+  /* Shown until audio is actually running, in clean mode too. Without it a
+     session can silently run with no breathing, which would look like a
+     working avatar condition and not be one. */
+  #gate {
+    position: fixed; inset: 0; display: grid; place-items: center;
+    background: #000000d9; cursor: pointer; z-index: 10;
+  }
+  #gate.hidden { display: none; }
+  #gate div { text-align: center; color: #e8e8e8; line-height: 2; }
+  #gate span { display: block; color: #8b93a1; font-size: 12px; }
+  b { color: #fff; font-weight: 600; }
+</style>
+</head>
+<body>
+<div id="stage"><img id="cam" alt=""><canvas id="view"></canvas></div>
+<div id="gate"><div>click to start
+  <span>the browser blocks the breathing sound until you do</span></div></div>
+<div id="panel">
+  <label>fatigue <b><span id="fval">0</span>%</b></label>
+  <input id="fatigue" type="range" min="0" max="100" step="0.5" value="0">
+  <label>state <b><span id="sval">squat</span></b></label>
+  <div id="status">connecting…</div>
+  <div id="audio">audio not started</div>
+</div>
+<script type="importmap">
+{ "imports": {
+    "three": "./vendor/build/three.module.js",
+    "three/addons/": "./vendor/jsm/"
+} }
+</script>
+<script type="module" src="./avatar.js"></script>
+</body>
+</html>

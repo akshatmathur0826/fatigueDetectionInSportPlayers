@@ -85,6 +85,50 @@ class ExcelLogger:
             "trunk_flex_score",
             "trunk_score",
             "final_fatigue_score",
+            # The same score before the "never goes down" rule is applied, plus
+            # how much of the signal weight actually had a baseline behind it.
+            # final_fatigue_score can only rise, so on its own it cannot show
+            # whether a reading was earned or was the high-water mark of one
+            # noisy rep. These two columns are what make that checkable.
+            "fatigue_score_unsticky",
+            "squat_weight_available",
+            "squat_score_confident",
+            # Which camera the knee/hip angles came from that frame: "side"
+            # (preferred) or "front" (fallback). The two carry a small
+            # systematic offset, so reps measured different ways are not
+            # directly comparable -- filter on this before pooling.
+            "squat_angle_source",
+            # Squat pacing. The avatar sets the tempo and the participant
+            # follows it, so the gap between these two rep counts is the
+            # pace-adherence measure.
+            "squat_rep_count",
+            "squat_depth_loss_pct",
+            "squat_vel_loss_pct",
+            "squat_rep_seconds",
+            "squat_tempo_gain_pct",
+            # Hip-shoulder coupling on the ascent: r near 1 when the two rise
+            # together, falling as the hips lead and the chest follows late.
+            "squat_coupling_r",
+            "squat_coupling_drop",
+            "squat_lean_loss_pct",
+            "squat_valgus_loss_pct",
+            "squat_asymmetry_deg",
+            "squat_score",
+            # Paired front/side measurement of the same sagittal angles, logged
+            # per frame so the two cameras can be compared on real
+            # participants. Nothing here feeds the score -- the front view
+            # remains primary until this data says otherwise.
+            "front_knee_angle_deg",
+            "front_hip_angle_deg",
+            "side_knee_angle_deg",
+            "side_knee_vel_deg_s",
+            "side_hip_angle_deg",
+            "side_trunk_vertical_deg",
+            "side_near_leg",
+            "knee_angle_front_minus_side_deg",
+            "avatar_rep_count",
+            "avatar_rep_phase",
+            "pace_error_reps",
         ]
         self.ws.append(header)
 
@@ -127,6 +171,33 @@ class ExcelLogger:
         trunk_flex_score: Optional[float] = None,
         trunk_score: Optional[float] = None,
         final_fatigue_score: Optional[float] = None,
+        fatigue_score_unsticky: Optional[float] = None,
+        squat_weight_available: Optional[float] = None,
+        squat_score_confident: Optional[Any] = None,
+        squat_angle_source: Optional[str] = None,
+
+        squat_rep_count: Optional[int] = None,
+        squat_depth_loss_pct: Optional[float] = None,
+        squat_vel_loss_pct: Optional[float] = None,
+        squat_rep_seconds: Optional[float] = None,
+        squat_tempo_gain_pct: Optional[float] = None,
+        squat_coupling_r: Optional[float] = None,
+        squat_coupling_drop: Optional[float] = None,
+        squat_lean_loss_pct: Optional[float] = None,
+        squat_valgus_loss_pct: Optional[float] = None,
+        squat_asymmetry_deg: Optional[float] = None,
+        squat_score: Optional[float] = None,
+
+        front_knee_angle_deg: Optional[float] = None,
+        front_hip_angle_deg: Optional[float] = None,
+        side_knee_angle_deg: Optional[float] = None,
+        side_knee_vel_deg_s: Optional[float] = None,
+        side_hip_angle_deg: Optional[float] = None,
+        side_trunk_vertical_deg: Optional[float] = None,
+        side_near_leg: Optional[str] = None,
+
+        avatar_rep_count: Optional[int] = None,
+        avatar_rep_phase: Optional[float] = None,
     ) -> None:
         epoch_s = float(t_now_s)
         t_rel = epoch_s - self.start_time_s
@@ -173,6 +244,39 @@ class ExcelLogger:
             trunk_flex_score,
             trunk_score,
             final_fatigue_score,
+            fatigue_score_unsticky,
+            squat_weight_available,
+            (bool(squat_score_confident)
+             if squat_score_confident is not None else None),
+            squat_angle_source,
+            squat_rep_count,
+            squat_depth_loss_pct,
+            squat_vel_loss_pct,
+            squat_rep_seconds,
+            squat_tempo_gain_pct,
+            squat_coupling_r,
+            squat_coupling_drop,
+            squat_lean_loss_pct,
+            squat_valgus_loss_pct,
+            squat_asymmetry_deg,
+            squat_score,
+            front_knee_angle_deg,
+            front_hip_angle_deg,
+            side_knee_angle_deg,
+            side_knee_vel_deg_s,
+            side_hip_angle_deg,
+            side_trunk_vertical_deg,
+            side_near_leg,
+            # Blank unless both cameras measured the same frame, so the column
+            # can be averaged without filtering out one-sided rows first.
+            (front_knee_angle_deg - side_knee_angle_deg)
+            if (front_knee_angle_deg is not None
+                and side_knee_angle_deg is not None) else None,
+            avatar_rep_count,
+            avatar_rep_phase,
+            # Positive == the participant is behind the avatar's pace.
+            (avatar_rep_count - (squat_rep_count or 0))
+            if avatar_rep_count is not None else None,
         ]
 
         self.ws.append(row)

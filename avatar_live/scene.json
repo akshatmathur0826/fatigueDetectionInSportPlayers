@@ -1,0 +1,29 @@
+{
+  "glb": "avatar_live.glb",
+  "fps": 24,
+  "width": 405,
+  "height": 720,
+  "camera": {
+    "yfov_deg": 16.071421421069587,
+    "distance": 7.567439468236504,
+    "height": 0.9376936789776664
+  },
+  "clips": {
+    "squat": {
+      "fresh": "squat_f0",
+      "spent": "squat_f1",
+      "seconds": 3.0,
+      "loop": true,
+      "breath_phase": 0.75
+    },
+    "idle": {
+      "fresh": "idle_f0",
+      "spent": "idle_f1",
+      "seconds": 4.0,
+      "loop": true,
+      "breath_phase": 0.0
+    }
+  },
+  "eyelid_close_at_full_fatigue": 0.4,
+  "eyelid_shape_key": "eyesClosed"
+}
