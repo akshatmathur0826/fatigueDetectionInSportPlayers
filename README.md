@@ -72,19 +72,6 @@ trunk flexion/extension, which is measured from the side view. `depthai` is
 imported lazily, so the laptop path also works on a machine without it
 installed.
 
-### Accuracy caveat
-
-The OAK-D supplies real depth; a webcam does not. On the laptop path, metric
-joint positions come from MediaPipe's `pose_world_landmarks` — a monocular
-estimate in metres, centred on the hips rather than the camera. Both use the
-same axis convention and differ by a translation, so joint **angles** (all the
-fatigue trackers actually consume) are equivalent, and the per-joint Kalman
-depth filter is skipped because those landmarks arrive already smoothed.
-
-Absolute distance from the camera is not recoverable this way. Treat laptop
-runs as a development and demo mode: **numbers from the two modes are not
-directly comparable and should not be pooled in results.**
-
 ## Exercise mode
 
     python3 main.py --exercise squat      # avatar paces squats
