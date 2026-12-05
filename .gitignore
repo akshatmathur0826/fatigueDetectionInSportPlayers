@@ -12,3 +12,23 @@ avatar3d/pack/frames.npy
 avatar3d/audio/*.mp3
 avatar3d/audio/*.txt
 avatar3d/runtime/
+
+# Local-only: paper analysis/plots, run outputs, old sprite assets, leftovers
+wilcox.py
+velocity.py
+results.py
+CreateBuzzer.py
+fatigue.json
+oakapp.toml
+utils/
+avatar/
+avatar2/
+avatar copy*/
+tmp_avatar/
+trainer_hud/
+logs/
+logs copy/
+demo_logs/
+mock_logs/
+analysis_out*/
+*.xlsx
